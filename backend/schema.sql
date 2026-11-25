@@ -99,3 +99,34 @@ BEGIN
     DELETE FROM intake_daily_meals
     WHERE user_id = OLD.user_id AND eaten_on = OLD.eaten_on AND meal = OLD.meal AND entries = 0;
 END;
+CREATE TABLE IF NOT EXISTS plans (
+    id TEXT PRIMARY KEY,
+    user_id INTEGER NOT NULL REFERENCES users(id),
+    created_at TEXT NOT NULL,
+    request TEXT NOT NULL,
+    status TEXT NOT NULL,
+    kcal REAL NOT NULL,
+    protein REAL NOT NULL,
+    carbs REAL NOT NULL,
+    fat REAL NOT NULL,
+    snapshot TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_plans_user_date ON plans(user_id, created_at DESC, id DESC);
+CREATE TABLE IF NOT EXISTS plan_meals (
+    plan_id TEXT NOT NULL REFERENCES plans(id) ON DELETE CASCADE,
+    meal TEXT NOT NULL,
+    dish_id INTEGER NOT NULL REFERENCES dishes(id),
+    portions REAL NOT NULL,
+    grams REAL NOT NULL,
+    kcal REAL NOT NULL,
+    protein REAL NOT NULL,
+    carbs REAL NOT NULL,
+    fat REAL NOT NULL,
+    PRIMARY KEY (plan_id, meal)
+);
+CREATE TABLE IF NOT EXISTS document_outbox (
+    plan_id TEXT PRIMARY KEY REFERENCES plans(id) ON DELETE CASCADE,
+    payload TEXT NOT NULL,
+    delivered INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_outbox_pending ON document_outbox(delivered, plan_id);

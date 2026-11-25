@@ -1,0 +1,32 @@
+services:
+  mysql:
+    image: mysql:8.4
+    command: ["--log-bin-trust-function-creators=1"]
+    environment:
+      MYSQL_ROOT_PASSWORD: ${FOOD_MYSQL_ROOT_PASSWORD:?Set FOOD_MYSQL_ROOT_PASSWORD in .env}
+      MYSQL_DATABASE: ${FOOD_MYSQL_DATABASE:-food_sequence}
+      MYSQL_USER: ${FOOD_MYSQL_USER:-food_app}
+      MYSQL_PASSWORD: ${FOOD_MYSQL_PASSWORD:?Set FOOD_MYSQL_PASSWORD in .env}
+    ports:
+      - "127.0.0.1:${FOOD_MYSQL_PORT:-3306}:3306"
+    volumes:
+      - mysql_data:/var/lib/mysql
+    healthcheck:
+      test: ["CMD-SHELL", "mysqladmin ping -h 127.0.0.1 --silent"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+  mongodb:
+    image: mongo:8.0
+    ports:
+      - "127.0.0.1:27017:27017"
+    volumes:
+      - mongo_data:/data/db
+    healthcheck:
+      test: ["CMD", "mongosh", "--quiet", "--eval", "db.adminCommand('ping').ok"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+volumes:
+  mysql_data:
+  mongo_data:

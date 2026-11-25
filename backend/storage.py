@@ -1,6 +1,7 @@
 from contextlib import contextmanager
 from datetime import date
 import hashlib
+import json
 import secrets
 import sqlite3
 import time
@@ -28,6 +29,10 @@ def token_hash(token):
 
 
 class Store:
+    kind = "sqlite"
+    integrity_error = sqlite3.IntegrityError
+    unlimited = -1
+
     def __init__(self, path: Path):
         self.path = path
 
@@ -42,26 +47,30 @@ class Store:
         finally:
             db.close()
 
-    def initialize(self):
+    def initialize(self, seed=True):
         with self.connection() as db:
             db.execute("PRAGMA journal_mode = WAL")
             db.executescript(Path(__file__).with_name("schema.sql").read_text(encoding="utf-8"))
-            if db.execute("SELECT 1 FROM users LIMIT 1").fetchone():
-                return
-            db.executemany("INSERT INTO ingredients VALUES (?, ?, ?, ?, ?, ?)", [
-                (i, *row) for i, row in enumerate(INGREDIENTS, 1)
+            if seed:
+                self.seed(db)
+
+    def seed(self, db):
+        if db.execute("SELECT 1 FROM users LIMIT 1").fetchone():
+            return
+        db.executemany("INSERT INTO ingredients VALUES (?, ?, ?, ?, ?, ?)", [
+            (i, *row) for i, row in enumerate(INGREDIENTS, 1)
+        ])
+        for i, (name, meal, flavor, text, ingredients) in enumerate(DISHES, 1):
+            db.execute("INSERT INTO dishes VALUES (?, ?, ?, ?, ?, NULL)", (i, name, meal, flavor, text))
+            db.executemany("INSERT INTO dish_ingredients VALUES (?, ?, ?)", [
+                (i, key, grams) for key, grams in ingredients.items()
             ])
-            for i, (name, meal, flavor, text, ingredients) in enumerate(DISHES, 1):
-                db.execute("INSERT INTO dishes VALUES (?, ?, ?, ?, ?, NULL)", (i, name, meal, flavor, text))
-                db.executemany("INSERT INTO dish_ingredients VALUES (?, ?, ?)", [
-                    (i, key, grams) for key, grams in ingredients.items()
-                ])
-            for i, username, role, name in [
-                (1, "demo", "member", "小禾"), (2, "admin", "admin", "菜库管理员"),
-            ]:
-                db.execute("INSERT INTO users VALUES (?, ?, ?, ?)", (i, username, password_hash("food-demo"), role))
-                db.execute("INSERT INTO profiles VALUES (?, ?, 26, 'female', 165, 61, 'light', 'maintain', '清淡')",
-                           (i, name))
+        for i, username, role, name in [
+            (1, "demo", "member", "小禾"), (2, "admin", "admin", "菜库管理员"),
+        ]:
+            db.execute("INSERT INTO users VALUES (?, ?, ?, ?)", (i, username, password_hash("food-demo"), role))
+            db.execute("INSERT INTO profiles VALUES (?, ?, 26, 'female', 165, 61, 'light', 'maintain', '清淡')",
+                       (i, name))
 
     def login(self, username, password):
         with self.connection() as db:
@@ -93,7 +102,7 @@ class Store:
             row = dict(db.execute("SELECT * FROM profiles WHERE user_id = ?", (user_id,)).fetchone())
             row.pop("user_id")
             row["excluded_ingredients"] = [
-                r[0] for r in db.execute("SELECT ingredient_id FROM profile_exclusions WHERE user_id = ?", (user_id,))
+                r["ingredient_id"] for r in db.execute("SELECT ingredient_id FROM profile_exclusions WHERE user_id = ?", (user_id,))
             ]
             return row
 
@@ -102,9 +111,11 @@ class Store:
         self.validate_ingredients(exclusions)
         with self.connection() as db:
             db.execute(
-                """UPDATE profiles SET display_name=:display_name, age=:age, sex=:sex, height_cm=:height_cm,
-                   weight_kg=:weight_kg, activity=:activity, goal=:goal, preferred_flavor=:preferred_flavor
-                   WHERE user_id=:user_id""", {**profile, "user_id": user_id},
+                """UPDATE profiles SET display_name=?, age=?, sex=?, height_cm=?,
+                   weight_kg=?, activity=?, goal=?, preferred_flavor=?
+                   WHERE user_id=?""",
+                (*[profile[key] for key in ("display_name", "age", "sex", "height_cm", "weight_kg",
+                                           "activity", "goal", "preferred_flavor")], user_id),
             )
             db.execute("DELETE FROM profile_exclusions WHERE user_id = ?", (user_id,))
             db.executemany("INSERT INTO profile_exclusions VALUES (?, ?)", [(user_id, key) for key in exclusions])
@@ -121,27 +132,26 @@ class Store:
         with self.connection() as db:
             filters = "WHERE (? IS NULL OR d.meal = ?) AND instr(d.name, ?) > 0"
             params = (meal, meal, query)
-            count = db.execute(f"SELECT count(*) FROM dishes d {filters}", params).fetchone()[0]
+            count = db.execute(f"SELECT count(*) AS total FROM dishes d {filters}", params).fetchone()["total"]
             rows = db.execute(
                 f"""SELECT d.*, n.grams, n.kcal, n.protein, n.carbs, n.fat
                     FROM dishes d JOIN dish_nutrition n ON d.id = n.dish_id
                     {filters} ORDER BY d.id LIMIT ? OFFSET ?""",
-                (*params, size if size is not None else -1, (page - 1) * (size or 0)),
+                (*params, size if size is not None else self.unlimited, (page - 1) * (size or 0)),
             ).fetchall()
             items = {row["id"]: dict(row, ingredients=[]) for row in rows}
             if items:
-                # The subquery uses the same page and avoids one lookup per dish.
+                # Use page IDs to avoid a per-dish lookup and MySQL 5.7's LIMIT/IN restriction.
+                placeholders = ",".join("?" for _ in items)
                 links = db.execute(
                     f"""SELECT di.dish_id, i.id, i.name, i.category, di.grams
                         FROM dish_ingredients di JOIN ingredients i ON di.ingredient_id=i.id
-                        WHERE di.dish_id IN (
-                            SELECT d.id FROM dishes d {filters} ORDER BY d.id LIMIT ? OFFSET ?
-                        ) ORDER BY i.id""",
-                    (*params, size if size is not None else -1, (page - 1) * (size or 0)),
+                        WHERE di.dish_id IN ({placeholders}) ORDER BY i.id""", tuple(items),
                 )
                 for link in links:
-                    dish_id, *ingredient = link
-                    items[dish_id]["ingredients"].append(dict(zip(("id", "name", "category", "grams"), ingredient)))
+                    items[link["dish_id"]]["ingredients"].append({
+                        key: link[key] for key in ("id", "name", "category", "grams")
+                    })
             for item in items.values():
                 key = item.pop("image_key")
                 item["image_url"] = f"/images/{key}" if key else None
@@ -164,7 +174,7 @@ class Store:
                     (dish_id, i["id"], i["grams"]) for i in dish["ingredients"]
                 ])
                 return dish_id
-        except sqlite3.IntegrityError as exc:
+        except self.integrity_error as exc:
             raise Invalid("菜品名称已存在。") from exc
 
     def set_image(self, dish_id, key):
@@ -173,7 +183,7 @@ class Store:
 
     def records(self, user_id, page, size):
         with self.connection() as db:
-            count = db.execute("SELECT count(*) FROM intake_records WHERE user_id=?", (user_id,)).fetchone()[0]
+            count = db.execute("SELECT count(*) AS total FROM intake_records WHERE user_id=?", (user_id,)).fetchone()["total"]
             rows = db.execute(
                 """SELECT id, dish_id, dish_name, eaten_on, meal, portions, kcal, protein, carbs, fat
                    FROM intake_records WHERE user_id=? ORDER BY eaten_on DESC, id DESC LIMIT ? OFFSET ?""",
@@ -187,11 +197,11 @@ class Store:
         with self.connection() as db:
             cursor = db.execute(
                 """INSERT INTO intake_records(user_id, dish_id, dish_name, eaten_on, meal, portions, kcal, protein, carbs, fat)
-                   SELECT :user, d.id, d.name, :day, :meal, :portions, n.kcal*:portions,
-                          n.protein*:portions, n.carbs*:portions, n.fat*:portions
-                   FROM dishes d JOIN dish_nutrition n ON n.dish_id = d.id WHERE d.id = :dish""",
-                dict(user=user_id, day=record["eaten_on"].isoformat(), meal=record["meal"],
-                     portions=record["portions"], dish=record["dish_id"]),
+                   SELECT ?, d.id, d.name, ?, ?, ?, n.kcal*?,
+                          n.protein*?, n.carbs*?, n.fat*?
+                   FROM dishes d JOIN dish_nutrition n ON n.dish_id = d.id WHERE d.id = ?""",
+                (user_id, record["eaten_on"].isoformat(), record["meal"],
+                 *([record["portions"]] * 5), record["dish_id"]),
             )
             if not cursor.rowcount:
                 raise Invalid("菜品不存在。")
@@ -203,10 +213,10 @@ class Store:
 
     def recent_dishes(self, user_id, start, end):
         with self.connection() as db:
-            return dict(db.execute(
-                """SELECT dish_id, COUNT(*) FROM intake_records WHERE user_id=? AND eaten_on BETWEEN ? AND ?
+            return {row["dish_id"]: row["total"] for row in db.execute(
+                """SELECT dish_id, COUNT(*) AS total FROM intake_records WHERE user_id=? AND eaten_on BETWEEN ? AND ?
                    GROUP BY dish_id""", (user_id, start, end),
-            ).fetchall())
+            ).fetchall()}
 
     def daily_meals(self, user_id, start, end):
         with self.connection() as db:
@@ -216,3 +226,63 @@ class Store:
                 (user_id, start, end),
             )
             return [dict(row) for row in rows]
+
+    def save_plan(self, doc):
+        with self.connection() as db:
+            self.insert_plan(db, doc)
+        return doc
+
+    def insert_plan(self, db, doc):
+        from .documents import agent_document
+
+        # The plan, its meal relations and the pending MongoDB write commit together.
+        db.execute(
+            """INSERT INTO plans(id, user_id, created_at, request, status, kcal, protein, carbs, fat, snapshot)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (doc["id"], doc["user_id"], doc["created_at"], doc["request"], doc["status"],
+             *[doc["totals"][key] for key in NUTRIENTS], json.dumps(doc, ensure_ascii=False)),
+        )
+        db.executemany(
+            """INSERT INTO plan_meals(plan_id, meal, dish_id, portions, grams, kcal, protein, carbs, fat)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            [(doc["id"], meal["meal"], meal["dish_id"], meal["portions"], meal["grams"],
+              *[meal["nutrients"][key] for key in NUTRIENTS]) for meal in doc["meals"]],
+        )
+        db.execute("INSERT INTO document_outbox(plan_id, payload) VALUES (?, ?)",
+                   (doc["id"], json.dumps(agent_document(doc), ensure_ascii=False)))
+
+    def plan(self, user_id, plan_id):
+        with self.connection() as db:
+            row = db.execute("SELECT snapshot FROM plans WHERE id=? AND user_id=?", (plan_id, user_id)).fetchone()
+            return json.loads(row["snapshot"]) if row else None
+
+    def plans(self, user_id, offset, limit):
+        with self.connection() as db:
+            total = db.execute("SELECT COUNT(*) AS total FROM plans WHERE user_id=?", (user_id,)).fetchone()["total"]
+            rows = db.execute(
+                """SELECT id, created_at, request, status, kcal, protein, carbs, fat FROM plans WHERE user_id=?
+                   ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?""", (user_id, limit, offset),
+            ).fetchall()
+            return [
+                {**{key: row[key] for key in ("id", "created_at", "request", "status")},
+                 "totals": {key: row[key] for key in NUTRIENTS}}
+                for row in rows
+            ], total
+
+    def pending_documents(self, limit=20):
+        with self.connection() as db:
+            rows = db.execute("SELECT payload FROM document_outbox WHERE delivered=0 ORDER BY plan_id LIMIT ?",
+                              (limit,)).fetchall()
+            return [json.loads(row["payload"]) for row in rows]
+
+    def mark_delivered(self, plan_id):
+        with self.connection() as db:
+            db.execute("UPDATE document_outbox SET delivered=1 WHERE plan_id=?", (plan_id,))
+
+    def pending_count(self):
+        with self.connection() as db:
+            return db.execute("SELECT COUNT(*) AS total FROM document_outbox WHERE delivered=0").fetchone()["total"]
+
+    def ping(self):
+        with self.connection() as db:
+            db.execute("SELECT 1").fetchone()

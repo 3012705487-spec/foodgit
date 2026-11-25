@@ -1,8 +1,10 @@
 from datetime import date
+from dataclasses import replace
 from io import BytesIO
 from pathlib import Path
 from shutil import rmtree
 import unittest
+import os
 from unittest.mock import patch
 from uuid import uuid4
 
@@ -10,6 +12,9 @@ from fastapi.testclient import TestClient
 from PIL import Image
 
 from backend.api import create_app
+from backend.config import Settings
+from backend.mysql import MySQLStore
+from backend.plan_service import PlanService
 
 
 class FoodFlows(unittest.TestCase):
@@ -19,10 +24,24 @@ class FoodFlows(unittest.TestCase):
         directory = root / f"test-{uuid4().hex}"
         directory.mkdir()
         self.addCleanup(self.cleanup_scratch, root, directory)
-        # Keep tests isolated from any personal Mongo configuration.
-        self.enterContext(patch.dict("os.environ", {"FOOD_MONGO_URI": ""}))
-        self.client = self.enterContext(TestClient(create_app(directory)))
+        database = os.environ.get("FOOD_TEST_MYSQL_DATABASE")
+        settings = Settings(sql_backend="sqlite", mongo_uri=None)
+        if database:
+            if not database.startswith("food_sequence_test_"):
+                raise ValueError("请使用 food_sequence_test_ 前缀的专用空测试库。")
+            settings = replace(Settings.load(), mysql_database=database, mongo_database=database)
+            self.empty_test_database(settings)
+        self.client = self.enterContext(TestClient(create_app(directory, settings=settings)))
         self.member = self.sign_in("demo")
+
+    @staticmethod
+    def empty_test_database(settings):
+        store = MySQLStore(settings)
+        store.initialize(seed=False)
+        with store.connection() as db:
+            for table in ("document_outbox", "plan_meals", "plans", "intake_records", "intake_daily_meals",
+                          "sessions", "profile_exclusions", "dish_ingredients", "dishes", "profiles", "ingredients", "users"):
+                db.execute(f"DELETE FROM {table}")
 
     @staticmethod
     def cleanup_scratch(root, directory):
@@ -56,6 +75,38 @@ class FoodFlows(unittest.TestCase):
         self.assertAlmostEqual(plan["totals"]["kcal"], sum(d["nutrients"]["kcal"] for d in plan["meals"]), delta=.2)
         self.assertEqual(self.client.get("/api/plans/" + plan["id"], headers=self.member).json(), plan)
         self.assertEqual(self.client.get("/api/plans/" + plan["id"], headers=self.sign_in("admin")).status_code, 404)
+        trace = self.client.get("/api/plans/" + plan["id"] + "/trace", headers=self.member)
+        self.assertEqual(trace.status_code, 200)
+        self.assertEqual(trace.json()["intent"], plan["intent"])
+        self.assertEqual(trace.json()["tool_calls"], plan["tools"])
+        self.assertEqual(self.client.get("/api/plans/" + plan["id"] + "/trace",
+                                         headers=self.sign_in("admin")).status_code, 404)
+
+    def test_relational_plan_survives_document_failure_and_retry(self):
+        service = self.client.app.state.plan_service
+        # Prevent the periodic worker from flushing before the failure assertion.
+        with service.lock:
+            response = self.client.post("/api/plans", headers=self.member, json={})
+            self.assertEqual(response.status_code, 201, response.text)
+            plan = response.json()
+            self.assertEqual(service.store.pending_count(), 1)
+            with patch.object(service.documents, "get", return_value=None):
+                self.assertEqual(self.client.get("/api/plans/" + plan["id"] + "/trace",
+                                                 headers=self.member).status_code, 202)
+        with patch.object(service.documents, "save", side_effect=OSError("temporary offline")):
+            service.flush()
+        self.assertEqual(self.client.get("/api/plans/" + plan["id"], headers=self.member).json(), plan)
+        # A newly created service also resumes delivery, as it would after restart.
+        restarted = PlanService(service.store, service.documents)
+        restarted.flush()
+        self.assertEqual(service.store.pending_count(), 0)
+        with service.store.connection() as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) AS total FROM plan_meals WHERE plan_id=?",
+                                       (plan["id"],)).fetchone()["total"], 3)
+            db.execute("UPDATE document_outbox SET delivered=0 WHERE plan_id=?", (plan["id"],))
+        restarted.flush()
+        trace = self.client.get("/api/plans/" + plan["id"] + "/trace", headers=self.member)
+        self.assertEqual(trace.json()["plan_id"], plan["id"])
 
     def test_unknown_or_impossible_restrictions_do_not_create_a_plan(self):
         unknown = self.client.post("/api/plans", headers=self.member, json={"message": "不吃芝麻"})

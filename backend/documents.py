@@ -1,4 +1,4 @@
-"""One document per plan: nested meals and the exact inputs/targets used."""
+"""Agent execution documents stored separately from relational plan results."""
 from datetime import datetime, timezone
 import json
 from pathlib import Path
@@ -9,21 +9,29 @@ def new_plan(user_id, result):
     return dict(result, id=uuid4().hex, user_id=user_id, created_at=datetime.now(timezone.utc).isoformat())
 
 
+def agent_document(plan):
+    return {
+        "id": plan["id"], "plan_id": plan["id"], "user_id": plan["user_id"],
+        "created_at": plan["created_at"], "message": plan["request"],
+        "intent": plan["intent"], "targets": plan["targets"],
+        "tool_calls": plan["tools"], "search": plan["search"],
+        "explanation": plan["explanation"], "status": plan["status"],
+    }
+
+
 class LocalDocuments:
-    """Small offline store for the demo; one folder per account."""
+    """Explicit offline test mode."""
     kind = "local"
 
     def __init__(self, root: Path):
         self.root = root
 
-    def save(self, user_id, result):
-        doc = new_plan(user_id, result)
-        folder = self.root / str(user_id)
+    def save(self, doc):
+        folder = self.root / str(doc["user_id"])
         folder.mkdir(parents=True, exist_ok=True)
-        temp = folder / f"{doc['id']}.tmp"
+        temp = folder / f"{doc['id']}.{uuid4().hex}.tmp"
         temp.write_text(json.dumps(doc, ensure_ascii=False), encoding="utf-8")
-        temp.replace(temp.with_suffix(".json"))
-        return doc
+        temp.replace(folder / f"{doc['id']}.json")
 
     def get(self, user_id, plan_id):
         path = self.root / str(user_id) / f"{plan_id}.json"
@@ -33,36 +41,38 @@ class LocalDocuments:
     def read(path):
         return json.loads(path.read_text(encoding="utf-8"))
 
-    def list(self, user_id, offset, limit):
-        files = sorted((self.root / str(user_id)).glob("*.json"),
-                       key=lambda p: (p.stat().st_mtime_ns, p.name), reverse=True)
-        return [self.read(path) for path in files[offset:offset + limit]], len(files)
+    def ping(self):
+        return True
+
+    def close(self):
+        pass
 
 
 class MongoDocuments:
     kind = "mongodb"
 
-    def __init__(self, uri):
+    def __init__(self, uri, database):
         from pymongo import MongoClient
 
-        self.client = MongoClient(uri, serverSelectionTimeoutMS=4000)
+        self.client = MongoClient(uri, serverSelectionTimeoutMS=2000, connectTimeoutMS=2000, socketTimeoutMS=3000)
         try:
-            self.collection = self.client["food_sequence"]["plans"]
+            self.ping()
+            self.collection = self.client[database]["agent_runs"]
             self.collection.create_index([("user_id", 1), ("created_at", -1), ("id", -1)])
             self.collection.create_index("id", unique=True)
         except Exception:
             self.client.close()
             raise
 
-    def save(self, user_id, result):
-        doc = new_plan(user_id, result)
-        self.collection.insert_one(doc.copy())
-        return doc
+    def save(self, doc):
+        self.collection.replace_one({"id": doc["id"]}, doc.copy(), upsert=True)
 
     def get(self, user_id, plan_id):
         return self.collection.find_one({"user_id": user_id, "id": plan_id}, {"_id": 0})
 
-    def list(self, user_id, offset, limit):
-        query = {"user_id": user_id}
-        docs = self.collection.find(query, {"_id": 0}).sort([("created_at", -1), ("id", -1)]).skip(offset).limit(limit)
-        return list(docs), self.collection.count_documents(query)
+    def ping(self):
+        self.client.admin.command("ping")
+        return True
+
+    def close(self):
+        self.client.close()

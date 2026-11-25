@@ -1,4 +1,5 @@
 from contextlib import asynccontextmanager
+import asyncio
 from datetime import date, timedelta
 from io import BytesIO
 import os
@@ -16,9 +17,12 @@ from PIL import Image, ImageOps, UnidentifiedImageError
 from starlette.concurrency import run_in_threadpool
 
 from .agent import generate_plan
+from .config import Settings
 from .documents import LocalDocuments, MongoDocuments
+from .mysql import MySQLStore
 from .models import DishInput, Login, Meal, PlanRequest, Profile, Record
 from .nutrition import calculate_targets
+from .plan_service import PlanService
 from .storage import MEALS, NUTRIENTS, Invalid, Store
 
 
@@ -80,25 +84,42 @@ def save_image(content, images, dish_id, store):
     return {"image_url": f"/images/{key}"}
 
 
-def create_app(data_dir=None):
+def create_app(data_dir=None, settings=None):
+    settings = settings or Settings.load()
     data_dir = FilePath(data_dir or os.environ.get("FOOD_DATA_DIR", ROOT / "runtime"))
     images = data_dir / "images"
-    store = Store(data_dir / "food.sqlite3")
+    store = MySQLStore(settings) if settings.sql_backend == "mysql" else Store(data_dir / "food.sqlite3")
+
+    async def sync_documents(service, stop):
+        while not stop.is_set():
+            await run_in_threadpool(service.flush)
+            try:
+                await asyncio.wait_for(stop.wait(), timeout=5)
+            except asyncio.TimeoutError:
+                pass
 
     @asynccontextmanager
     async def lifespan(app):
         images.mkdir(parents=True, exist_ok=True)
-        store.initialize()
-        mongo_uri = os.environ.get("FOOD_MONGO_URI")
-        docs = MongoDocuments(mongo_uri) if mongo_uri else LocalDocuments(data_dir / "plans")
+        await run_in_threadpool(store.initialize)
+        if settings.mongo_uri:
+            docs = await run_in_threadpool(MongoDocuments, settings.mongo_uri, settings.mongo_database)
+        else:
+            docs = LocalDocuments(data_dir / "agent_runs")
+        service = PlanService(store, docs)
+        app.state.store = store
         app.state.documents = docs
+        app.state.plan_service = service
+        stop = asyncio.Event()
+        worker = asyncio.create_task(sync_documents(service, stop))
         try:
             yield
         finally:
-            if isinstance(docs, MongoDocuments):
-                docs.client.close()
+            stop.set()
+            await worker
+            docs.close()
 
-    app = FastAPI(title="食序 · 饮食规划 API", version="0.1.0", lifespan=lifespan)
+    app = FastAPI(title="食序 · 饮食规划 API", version="0.2.0", lifespan=lifespan)
     bearer = HTTPBearer(auto_error=False)
 
     def session(credentials: HTTPAuthorizationCredentials | None = Depends(bearer)):
@@ -127,7 +148,19 @@ def create_app(data_dir=None):
 
     @app.get("/api/health")
     def health():
-        return {"status": "ok", "plan_store": app.state.documents.kind, "date": date.today().isoformat()}
+        databases = {}
+        for name, database in (("relational", store), ("documents", app.state.documents)):
+            try:
+                database.ping()
+                databases[name] = "ok"
+            except Exception:
+                databases[name] = "unavailable"
+        pending = store.pending_count() if databases["relational"] == "ok" else None
+        return {
+            "status": "ok" if all(value == "ok" for value in databases.values()) and pending == 0 else "degraded",
+            "sql_store": store.kind, "plan_store": store.kind, "document_store": app.state.documents.kind,
+            "databases": databases, "pending_documents": pending, "date": date.today().isoformat(),
+        }
 
     @app.post("/api/auth/login")
     def login(payload: Login):
@@ -183,22 +216,33 @@ def create_app(data_dir=None):
     @app.post("/api/plans", status_code=201)
     def create_plan(payload: PlanRequest, user=Depends(member)):
         result = generate_plan(store, user["id"], payload.model_dump())
-        return app.state.documents.save(user["id"], result)
+        return app.state.plan_service.save(user["id"], result)
 
     @app.get("/api/plans")
     def plans(user=Depends(member), page: PAGE = 1, size: SIZE = 8):
-        docs, total = app.state.documents.list(user["id"], (page - 1) * size, size)
-        summaries = [{k: doc[k] for k in ("id", "created_at", "request", "status", "totals")} for doc in docs]
-        return paginated(summaries, total, page, size)
+        rows, total = store.plans(user["id"], (page - 1) * size, size)
+        return paginated(rows, total, page, size)
 
     @app.get("/api/plans/{plan_id}")
     def plan(plan_id: str, user=Depends(member)):
         if not re.fullmatch("[0-9a-f]{32}", plan_id):
             raise HTTPException(404, "方案不存在。")
-        doc = app.state.documents.get(user["id"], plan_id)
+        doc = store.plan(user["id"], plan_id)
         if not doc:
             raise HTTPException(404, "方案不存在。")
         return doc
+
+    @app.get("/api/plans/{plan_id}/trace")
+    def trace(plan_id: str, user=Depends(member)):
+        if not re.fullmatch("[0-9a-f]{32}", plan_id) or not store.plan(user["id"], plan_id):
+            raise HTTPException(404, "方案不存在。")
+        try:
+            document = app.state.documents.get(user["id"], plan_id)
+        except Exception:
+            raise HTTPException(503, "执行文档暂时无法读取，请稍后重试。") from None
+        if document is None:
+            return JSONResponse(status_code=202, content={"status": "pending", "detail": "执行文档正在同步。"})
+        return document
 
     @app.get("/api/records")
     def records(user=Depends(member), page: PAGE = 1, size: SIZE = 8):
