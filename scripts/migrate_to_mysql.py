@@ -1,6 +1,7 @@
 """Import the previous SQLite catalog/records and JSON or MongoDB plans."""
 import argparse
 import json
+import os
 from pathlib import Path
 import sqlite3
 import sys
@@ -8,7 +9,7 @@ import sys
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from backend.config import ROOT, Settings
-from backend.documents import MongoDocuments
+from backend.documents import LocalDocuments, MongoDocuments
 from backend.mysql import MySQLStore
 from backend.plan_service import PlanService
 
@@ -54,7 +55,11 @@ def main():
     args = parser.parse_args()
     settings = Settings.load()
     target = MySQLStore(settings)
-    docs = MongoDocuments(settings.mongo_uri, settings.mongo_database)
+    if args.legacy_mongo and not settings.mongo_uri:
+        parser.error("--legacy-mongo 需要在 .env 中配置 FOOD_MONGO_URI。")
+    data_dir = Path(os.environ.get("FOOD_DATA_DIR", ROOT / "runtime"))
+    docs = (MongoDocuments(settings.mongo_uri, settings.mongo_database) if settings.mongo_uri
+            else LocalDocuments(data_dir / "agent_runs"))
     try:
         legacy = docs.client[settings.mongo_database]["plans"] if args.legacy_mongo else None
         counts = migrate(args.sqlite, args.plans, target, legacy)
@@ -63,7 +68,7 @@ def main():
             before = target.pending_count()
             service.flush()
             if target.pending_count() == before:
-                raise RuntimeError("关系数据已迁移，MongoDB 同步待重试。启动应用后会自动补写。")
+                raise RuntimeError("关系数据已迁移，执行文档待同步。启动应用后会自动补写。")
         print(json.dumps(counts, ensure_ascii=False))
     finally:
         docs.close()

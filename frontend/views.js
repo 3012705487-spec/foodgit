@@ -66,15 +66,36 @@ export function planOutput(plan) {
   if (!plan) return `<section class="card"><div class="sectionhead"><h2>本次饮食方案</h2><span class="badge">一日三餐</span></div>
     ${empty("你的三餐计划将在这里出现", "输入你今天想怎么吃，或选择一个示例开始。")}</section>`;
   const closest = plan.status === "closest";
+  const parser = {
+    deepseek: "DeepSeek 在线解析",
+    deepseek_mixed: "DeepSeek 与本地校验",
+    llm: "在线大模型",
+    local: "本地中文解析",
+    local_fallback: "本地解析（DeepSeek 未给出可直接规划的结果）",
+  }[plan.intent?.interpreter];
+  const clauseStatus = {applied: "已转成规划条件", partial: "部分转成规划条件", context: "作为背景理解", unresolved: "未纳入本次规划"};
+  const clauseSource = {deepseek: "DeepSeek", local: "本地校验"};
+  const reviewStatus = {met: "符合", unmet: "偏好未达成", ranked: "已参与排序"};
+  const coverage = plan.intent?.interpretation_coverage || [];
+  const review = plan.review || [];
   return `<section class="card"><div class="sectionhead"><h2>一日三餐方案</h2>
     <span class="badge ${closest ? "warning" : ""}">${closest ? "近似方案" : "营养区间达标"}</span></div>
     ${metrics(plan.totals, plan.targets.ranges)}
     ${plan.meals.map((dish) => `<article class="meal">${visual(dish)}<div>
-      <p class="caption">${MEALS[dish.meal]} · ${dish.flavor}</p><h3>${escape(dish.name)}</h3>
+      <p class="caption">${MEALS[dish.meal]} · ${dish.flavor}${dish.soft_texture ? " · 软口感" : ""}</p><h3>${escape(dish.name)}</h3>
       <p class="caption">${dish.ingredients.map((i) => escape(i.name) + " " + num(i.grams) + "g").join(" · ")}</p>
       <p class="caption">${num(dish.portions)} 份 · ${num(dish.grams)} g · ${num(dish.nutrients.kcal)} kcal</p>
     </div><button class="button" data-action="log-plan" data-meal="${dish.meal}">记一餐</button></article>`).join("")}
+    ${review.length ? `<details><summary>核对每项需求</summary><div class="table-wrap"><table>
+      <thead><tr><th>餐次</th><th>条件</th><th>结果</th></tr></thead>
+      <tbody>${review.map((row) => `<tr><td>${escape(row.scope)}</td><td>${escape(row.rule)}</td>
+        <td>${reviewStatus[row.status]}${row.actual ? " · " + escape(row.actual) : ""}</td></tr>`).join("")}</tbody>
+    </table></div></details>` : ""}
     </section><section class="card"><h2 class="card-title">为什么这么搭配</h2>
+    ${parser ? `<p class="caption">需求解析 · ${parser}</p>` : ""}
+    ${coverage.length ? `<details><summary>查看原话如何处理</summary><ul class="explanation">
+      ${coverage.map((clause) => `<li>${escape(clause.text)} · ${clauseStatus[clause.status]} · ${clauseSource[clause.source]}</li>`).join("")}
+    </ul></details>` : ""}
     <p class="caption">筛选后有 ${plan.search.eligible_dishes} 道候选菜，比较了 ${num(plan.search.combinations)} 种组合。</p>
     <ul class="explanation">${plan.explanation.map((line) => `<li>${escape(line)}</li>`).join("")}</ul></section>`;
 }
@@ -82,12 +103,12 @@ export function planOutput(plan) {
 export function plannerView(state) {
   const { profile, targets, ingredients, plan } = state;
   return `${hero()}<div class="layout">
-    <div class="stack"><section class="card"><p class="eyebrow overline">01 / YOUR REQUEST</p><h2 class="card-title">这一餐，你想怎么吃？</h2>
-      <p class="caption">可直接输入需求。留空时按个人画像规划。</p>
+    <div class="stack"><section class="card"><h2 class="card-title">今天想怎么吃？</h2>
+      <p class="caption">可以指定想吃的菜、忌口，以及全天或单餐的营养目标。留空时按个人画像规划。</p>
       <form id="plan" style="margin-top:14px">
         <label class="field">饮食需求<textarea name="message" maxlength="300" rows="3"
-          placeholder="例如：清淡一点，不吃花生，想减脂">${escape(state.draft.message)}</textarea></label>
-        <div class="chips" aria-label="示例需求">${["清淡一点，不吃花生", "高蛋白，微辣", "蛋奶素，不吃辣"].map((p) =>
+          placeholder="例如：我想减脂，早餐想吃燕麦，晚餐少油，全天别放花生">${escape(state.draft.message)}</textarea></label>
+        <div class="chips" aria-label="示例需求">${["早餐想喝粥，晚餐不超过500大卡", "对虾和花生过敏，晚餐少油", "午餐鸡肉或牛肉任选一种，全天蛋白质至少90克"].map((p) =>
           `<button type="button" class="chip" data-action="prompt" data-value="${p}">${p}</button>`).join("")}</div>
         <label class="choice"><input type="checkbox" name="vegetarian" ${state.draft.vegetarian ? "checked" : ""}>蛋奶素（可含蛋、奶）</label>
         ${exclusions(ingredients, state.draft.exclude)}

@@ -19,6 +19,7 @@ from starlette.concurrency import run_in_threadpool
 from .agent import generate_plan
 from .config import Settings
 from .documents import LocalDocuments, MongoDocuments
+from .intent_client import DeepSeekIntentClient
 from .mysql import MySQLStore
 from .models import DishInput, Login, Meal, PlanRequest, Profile, Record
 from .nutrition import calculate_targets
@@ -89,6 +90,7 @@ def create_app(data_dir=None, settings=None):
     data_dir = FilePath(data_dir or os.environ.get("FOOD_DATA_DIR", ROOT / "runtime"))
     images = data_dir / "images"
     store = MySQLStore(settings) if settings.sql_backend == "mysql" else Store(data_dir / "food.sqlite3")
+    intent_client = DeepSeekIntentClient(settings.deepseek_api_key) if settings.deepseek_api_key else None
 
     async def sync_documents(service, stop):
         while not stop.is_set():
@@ -159,6 +161,7 @@ def create_app(data_dir=None, settings=None):
         return {
             "status": "ok" if all(value == "ok" for value in databases.values()) and pending == 0 else "degraded",
             "sql_store": store.kind, "plan_store": store.kind, "document_store": app.state.documents.kind,
+            "deepseek_configured": intent_client is not None,
             "databases": databases, "pending_documents": pending, "date": date.today().isoformat(),
         }
 
@@ -215,7 +218,7 @@ def create_app(data_dir=None, settings=None):
 
     @app.post("/api/plans", status_code=201)
     def create_plan(payload: PlanRequest, user=Depends(member)):
-        result = generate_plan(store, user["id"], payload.model_dump())
+        result = generate_plan(store, user["id"], payload.model_dump(), client=intent_client)
         return app.state.plan_service.save(user["id"], result)
 
     @app.get("/api/plans")

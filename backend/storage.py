@@ -8,6 +8,8 @@ import time
 from pathlib import Path
 
 from .seed import DISHES, INGREDIENTS
+from .seed_expansion import DISHES as ADDITIONAL_DISHES
+from .seed_expansion import INGREDIENTS as ADDITIONAL_INGREDIENTS
 
 
 MEALS = ("breakfast", "lunch", "dinner")
@@ -52,25 +54,44 @@ class Store:
             db.execute("PRAGMA journal_mode = WAL")
             db.executescript(Path(__file__).with_name("schema.sql").read_text(encoding="utf-8"))
             if seed:
+                db.execute("BEGIN IMMEDIATE")
                 self.seed(db)
 
     def seed(self, db):
+        ingredient_ids = {row["name"]: row["id"] for row in db.execute("SELECT id, name FROM ingredients")}
+        for name, *values in INGREDIENTS + ADDITIONAL_INGREDIENTS:
+            if name not in ingredient_ids:
+                ingredient_ids[name] = db.execute(
+                    """INSERT INTO ingredients(name, category, protein_100g, carbs_100g, fat_100g)
+                       VALUES (?, ?, ?, ?, ?)""",
+                    (name, *values),
+                ).lastrowid
+
+        old_recipes = [
+            (name, meal, flavor, description, {INGREDIENTS[key - 1][0]: grams for key, grams in recipe.items()})
+            for name, meal, flavor, description, recipe in DISHES
+        ]
+        existing_dishes = {row["name"] for row in db.execute("SELECT name FROM dishes")}
+        for name, meal, flavor, description, recipe in old_recipes + ADDITIONAL_DISHES:
+            if name in existing_dishes:
+                continue
+            dish_id = db.execute(
+                "INSERT INTO dishes(name, meal, flavor, description) VALUES (?, ?, ?, ?)",
+                (name, meal, flavor, description),
+            ).lastrowid
+            db.executemany("INSERT INTO dish_ingredients VALUES (?, ?, ?)", [
+                (dish_id, ingredient_ids[ingredient], grams) for ingredient, grams in recipe.items()
+            ])
+
         if db.execute("SELECT 1 FROM users LIMIT 1").fetchone():
             return
-        db.executemany("INSERT INTO ingredients VALUES (?, ?, ?, ?, ?, ?)", [
-            (i, *row) for i, row in enumerate(INGREDIENTS, 1)
-        ])
-        for i, (name, meal, flavor, text, ingredients) in enumerate(DISHES, 1):
-            db.execute("INSERT INTO dishes VALUES (?, ?, ?, ?, ?, NULL)", (i, name, meal, flavor, text))
-            db.executemany("INSERT INTO dish_ingredients VALUES (?, ?, ?)", [
-                (i, key, grams) for key, grams in ingredients.items()
-            ])
-        for i, username, role, name in [
-            (1, "demo", "member", "小禾"), (2, "admin", "admin", "菜库管理员"),
+        for username, role, name in [
+            ("demo", "member", "小禾"), ("admin", "admin", "菜库管理员"),
         ]:
-            db.execute("INSERT INTO users VALUES (?, ?, ?, ?)", (i, username, password_hash("food-demo"), role))
+            user_id = db.execute("INSERT INTO users(username, password_hash, role) VALUES (?, ?, ?)",
+                                 (username, password_hash("food-demo"), role)).lastrowid
             db.execute("INSERT INTO profiles VALUES (?, ?, 26, 'female', 165, 61, 'light', 'maintain', '清淡')",
-                       (i, name))
+                       (user_id, name))
 
     def login(self, username, password):
         with self.connection() as db:
@@ -235,7 +256,7 @@ class Store:
     def insert_plan(self, db, doc):
         from .documents import agent_document
 
-        # The plan, its meal relations and the pending MongoDB write commit together.
+        # The plan, its meal relations and the pending document write commit together.
         db.execute(
             """INSERT INTO plans(id, user_id, created_at, request, status, kcal, protein, carbs, fat, snapshot)
                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",

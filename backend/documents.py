@@ -16,11 +16,12 @@ def agent_document(plan):
         "intent": plan["intent"], "targets": plan["targets"],
         "tool_calls": plan["tools"], "search": plan["search"],
         "explanation": plan["explanation"], "status": plan["status"],
+        "review": plan.get("review", []),
     }
 
 
 class LocalDocuments:
-    """Explicit offline test mode."""
+    """Store per-user Agent execution documents on the local filesystem."""
     kind = "local"
 
     def __init__(self, root: Path):
