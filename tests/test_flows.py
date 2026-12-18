@@ -20,6 +20,7 @@ from backend.mysql import MySQLStore
 from backend.plan_service import PlanService
 from backend.seed import DISHES, INGREDIENTS
 from backend.seed_expansion import DISHES as ADDITIONAL_DISHES
+from backend.seed_catalog import DISHES as CATALOG_DISHES
 from backend.storage import Store
 
 
@@ -54,11 +55,14 @@ class FoodFlows(unittest.TestCase):
     @staticmethod
     def empty_test_database(settings):
         store = MySQLStore(settings)
-        store.initialize(seed=False)
-        with store.connection() as db:
-            for table in ("document_outbox", "plan_meals", "plans", "intake_records", "intake_daily_meals",
-                          "sessions", "profile_exclusions", "dish_ingredients", "dishes", "profiles", "ingredients", "users"):
-                db.execute(f"DELETE FROM {table}")
+        try:
+            store.initialize(seed=False)
+            with store.connection() as db:
+                for table in ("document_outbox", "plan_meals", "plans", "intake_records", "intake_daily_meals",
+                              "sessions", "profile_exclusions", "dish_ingredients", "dishes", "profiles", "ingredients", "users"):
+                    db.execute(f"DELETE FROM {table}")
+        finally:
+            store.close()
 
     @staticmethod
     def cleanup_scratch(root, directory):
@@ -275,7 +279,7 @@ class CatalogUpgrade(unittest.TestCase):
     def test_old_database_gets_new_dishes_while_preserving_existing_rows(self):
         with TemporaryDirectory() as folder:
             store = Store(Path(folder) / "food.sqlite3")
-            with patch("backend.storage.ADDITIONAL_DISHES", []), patch("backend.storage.ADDITIONAL_INGREDIENTS", []):
+            with patch("backend.storage.ADDITIONAL_DISHES", []), patch("backend.storage.ADDITIONAL_INGREDIENTS", []), patch("backend.storage.CATALOG_DISHES", []):
                 store.initialize()
             custom_id = store.create_dish({
                 "name": "自定义红薯拼盘", "meal": "lunch", "flavor": "清淡", "description": "",
@@ -292,7 +296,7 @@ class CatalogUpgrade(unittest.TestCase):
             store.initialize()
             store.initialize()
             dishes, count = store.dishes()
-            self.assertEqual(count, len(DISHES) + len(ADDITIONAL_DISHES) + 1)
+            self.assertEqual(count, len(DISHES) + len(ADDITIONAL_DISHES) + len(CATALOG_DISHES) + 1)
             self.assertEqual(len({item["name"] for item in dishes}), count)
             self.assertEqual(store.profile(1), profile)
             self.assertEqual(store.records(1, 1, 8)[0][0]["id"], old_record)
@@ -333,7 +337,7 @@ class ModelInterpretation(unittest.TestCase):
                 applied(2, meals={"dinner": {"nutrients": {"kcal": {"max": 520}}, "portion_size": "smaller"}}),
                 {"id": 3, "status": "unresolved", "reason": "missing_data", "required": False},
             )
-            with patch("backend.intent_client.httpx.post", return_value=response):
+            with patch("backend.intent_client.DeepSeekIntentClient._post", return_value=response):
                 result = client.post("/api/plans", headers=headers, json={"message": (
                     "中午就定那个鸡丝冬瓜烩饭，晚上给我压到五百二十千卡内，能少花些最好"
                 )})
@@ -345,7 +349,7 @@ class ModelInterpretation(unittest.TestCase):
             self.assertTrue(any("能少花些最好" in note for note in plan["intent"]["notes"]))
 
             response = model_reply({"id": 1, "status": "unresolved", "reason": "missing_data", "required": True})
-            with patch("backend.intent_client.httpx.post", return_value=response):
+            with patch("backend.intent_client.DeepSeekIntentClient._post", return_value=response):
                 denied = client.post("/api/plans", headers=headers, json={"message": "整天必须控制在25元内"})
             self.assertEqual(denied.status_code, 422, denied.text)
             self.assertIn("25元内", denied.json()["detail"])
@@ -365,7 +369,7 @@ class ModelInterpretation(unittest.TestCase):
                     login = client.post("/api/auth/login", json={"username": "demo", "password": "food-demo"}).json()
                     headers = {"Authorization": "Bearer " + login["token"]}
                     baseline = client.get("/api/targets", headers=headers).json()["energy_center"]
-                    with patch("backend.intent_client.httpx.post", return_value=model_result) as post:
+                    with patch("backend.intent_client.DeepSeekIntentClient._post", return_value=model_result) as post:
                         response = client.post("/api/plans", headers=headers, json={"message": message})
                     self.assertEqual(post.call_count, int(bool(key)))
                     self.assertEqual(response.status_code, 201, response.text)
@@ -388,7 +392,7 @@ class ModelInterpretation(unittest.TestCase):
                 applied(1, meals={"lunch": {"prefer": ["鸡胸肉"], "high_protein": True}}),
                 applied(2, meals={"dinner": {"exclude": ["花生"]}}),
             )
-            with patch("backend.intent_client.httpx.post", return_value=model) as post:
+            with patch("backend.intent_client.DeepSeekIntentClient._post", return_value=model) as post:
                 response = client.post("/api/plans", headers=headers, json={"message": message, "exclude": [chicken]})
             self.assertEqual(response.status_code, 201, response.text)
             self.assertEqual(post.call_args.args[0], str(req.url))
@@ -398,7 +402,7 @@ class ModelInterpretation(unittest.TestCase):
             self.assertEqual(payload["thinking"], {"type": "disabled"})
             self.assertEqual(payload["response_format"], {"type": "json_object"})
             outgoing = json.loads(post.call_args.kwargs["json"]["messages"][1]["content"])
-            self.assertEqual(set(outgoing), {"request", "vocabulary", "dishes", "recipe_tags", "clauses"})
+            self.assertEqual(set(outgoing), {"request", "vocabulary", "food_aliases", "dishes", "recipe_tags", "recipe_tags_by_meal", "clauses", "catalog_candidates"})
             self.assertIn("冬瓜鸡丝软烩饭", outgoing["dishes"]["lunch"])
             plan = response.json()
             self.assertEqual(plan["intent"]["interpreter"], "deepseek")
@@ -406,10 +410,12 @@ class ModelInterpretation(unittest.TestCase):
             self.assertEqual(plan["intent"]["meals"]["dinner"]["excluded_names"], ["花生"])
             self.assertFalse(chicken in {item["id"] for meal in plan["meals"] for item in meal["ingredients"]})
 
-            with patch("backend.intent_client.httpx.post", side_effect=httpx.ConnectError("offline")):
+            with patch("backend.intent_client.DeepSeekIntentClient._post", side_effect=httpx.ConnectError("offline")):
                 response = client.post("/api/plans", headers=headers, json={"message": message})
-                self.assertEqual(response.status_code, 422, response.text)
-                self.assertIn("DeepSeek 暂未返回可用的解析结果", response.json()["detail"])
+                self.assertEqual(response.status_code, 201, response.text)
+                self.assertEqual(response.json()["intent"]["semantic_diagnostics"]["state"], "network_error")
+                self.assertTrue(response.json()["intent"]["notes"])
+                self.assertEqual(response.json()["intent"]["meals"]["dinner"]["excluded_names"], ["花生"])
                 local = client.post("/api/plans", headers=headers, json={"message": "不吃花生，清淡一些"})
                 self.assertEqual(local.status_code, 201, local.text)
                 self.assertEqual(local.json()["intent"]["interpreter"], "local_fallback")
@@ -417,7 +423,7 @@ class ModelInterpretation(unittest.TestCase):
             soft_model = model_reply(
                 {"id": 1, "status": "context"}, applied(2, soft_texture=True, light_oil=True, flavor="清淡"),
             )
-            with patch("backend.intent_client.httpx.post", return_value=soft_model) as post:
+            with patch("backend.intent_client.DeepSeekIntentClient._post", return_value=soft_model) as post:
                 simple = client.post("/api/plans", headers=headers, json={"message": "我最近肚子不舒服，想吃点容易消化的"})
                 default = client.post("/api/plans", headers=headers, json={})
             self.assertEqual(post.call_count, 1)
@@ -433,7 +439,7 @@ class ModelInterpretation(unittest.TestCase):
         with TemporaryDirectory() as folder, TestClient(create_app(Path(folder), settings=settings)) as client:
             login = client.post("/api/auth/login", json={"username": "demo", "password": "food-demo"}).json()
             headers = {"Authorization": "Bearer " + login["token"]}
-            with patch("backend.intent_client.httpx.post", return_value=model):
+            with patch("backend.intent_client.DeepSeekIntentClient._post", return_value=model):
                 response = client.post("/api/plans", headers=headers, json={"message": "想吃那种勺子一压就散开的饭菜"})
             self.assertEqual(response.status_code, 201, response.text)
             plan = response.json()
@@ -441,7 +447,7 @@ class ModelInterpretation(unittest.TestCase):
             self.assertTrue(all(meal["soft_texture"] for meal in plan["meals"]))
 
             no_balance = httpx.Response(402, request=req)
-            with patch("backend.intent_client.httpx.post", return_value=no_balance):
+            with patch("backend.intent_client.DeepSeekIntentClient._post", return_value=no_balance):
                 offline = client.post("/api/plans", headers=headers, json={"message": "我最近肚子不舒服，想吃点容易消化的"})
             self.assertEqual(offline.status_code, 201, offline.text)
             self.assertEqual(offline.json()["intent"]["interpreter"], "local_fallback")

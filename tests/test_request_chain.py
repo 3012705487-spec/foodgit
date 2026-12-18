@@ -32,7 +32,7 @@ class RequestChain(unittest.TestCase):
         response = httpx.Response(200, request=request, json={
             "choices": [{"finish_reason": "stop", "message": {"content": json.dumps({"clauses": answers})}}],
         })
-        with patch("backend.intent_client.httpx.post", return_value=response) as post:
+        with patch("backend.intent_client.DeepSeekIntentClient._post", return_value=response) as post:
             result = self.client.post("/api/plans", json={"message": text})
         return result, post
 

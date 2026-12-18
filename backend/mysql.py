@@ -1,10 +1,11 @@
 """MySQL connections for the shared, parameterized SQL repository."""
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from pathlib import Path
 
 import pymysql
 
 from .storage import Store
+from .mysql_pool import MySQLPool
 
 
 class MySQLConnection:
@@ -37,6 +38,10 @@ class MySQLStore(Store):
 
     def __init__(self, settings):
         self.settings = settings
+        self.pool = MySQLPool(self.connect, settings.mysql_pool_size, settings.mysql_pool_timeout)
+
+    def close(self):
+        self.pool.close()
 
     def connect(self):
         conversions = pymysql.converters.conversions.copy()
@@ -54,17 +59,18 @@ class MySQLStore(Store):
 
     @contextmanager
     def connection(self):
-        raw = self.connect()
-        db = MySQLConnection(raw)
-        try:
-            yield db
-            raw.commit()
-        except Exception:
-            raw.rollback()
-            raise
-        finally:
-            db.close()
-            raw.close()
+        with self.pool.checkout() as raw:
+            db = MySQLConnection(raw)
+            try:
+                yield db
+                db.close()
+                raw.commit()
+            except BaseException:
+                with suppress(Exception):
+                    raw.rollback()
+                with suppress(Exception):
+                    db.close()
+                raise
 
     def initialize(self, seed=True):
         with self.connection() as db:

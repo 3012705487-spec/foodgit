@@ -73,18 +73,29 @@ export function planOutput(plan) {
     local: "本地中文解析",
     local_fallback: "本地解析（DeepSeek 未给出可直接规划的结果）",
   }[plan.intent?.interpreter];
-  const clauseStatus = {applied: "已转成规划条件", partial: "部分转成规划条件", context: "作为背景理解", unresolved: "未纳入本次规划"};
-  const clauseSource = {deepseek: "DeepSeek", local: "本地校验"};
+  const clauseStatus = {applied: "已转成规划条件", partial: "部分转成规划条件", inferred: "按日常偏好近似理解", context: "作为背景理解", unresolved: "未纳入本次规划"};
+  const clauseSource = {deepseek: "DeepSeek", deepseek_mixed: "DeepSeek 与本地校验", local: "本地校验"};
   const reviewStatus = {met: "符合", unmet: "偏好未达成", ranked: "已参与排序"};
   const coverage = plan.intent?.interpretation_coverage || [];
   const review = plan.review || [];
+  const diag = plan.intent?.semantic_diagnostics;
+  const diagText = diag ? ({
+    not_configured: "未配置 DeepSeek，使用本地解析",
+    not_needed: "本次无需调用 DeepSeek",
+    http_error: "DeepSeek HTTP " + (diag.http_status || "错误") + "，使用有效结果或本地兜底",
+    network_error: "DeepSeek 网络连接失败，使用有效结果或本地兜底",
+    timeout: "DeepSeek 请求超时，使用有效结果或本地兜底",
+    filtered: "DeepSeek 未返回可用结果",
+    invalid_output: "模型结构化输出未通过校验，使用有效结果或本地兜底",
+    ok: "DeepSeek 返回响应 · 请求 " + diag.attempts + " 次" + (diag.repair === "semantic" ? " · 已尝试语义补全" : diag.repair === "format" ? " · 已尝试格式修复" : ""),
+  }[diag.state] || "") : "";
   return `<section class="card"><div class="sectionhead"><h2>一日三餐方案</h2>
     <span class="badge ${closest ? "warning" : ""}">${closest ? "近似方案" : "营养区间达标"}</span></div>
     ${metrics(plan.totals, plan.targets.ranges)}
     ${plan.meals.map((dish) => `<article class="meal">${visual(dish)}<div>
-      <p class="caption">${MEALS[dish.meal]} · ${dish.flavor}${dish.soft_texture ? " · 软口感" : ""}</p><h3>${escape(dish.name)}</h3>
+      <p class="caption">${MEALS[dish.meal]} · ${dish.flavor}${dish.soft_texture ? " · 软口感" : ""}${dish.catalog_meal && dish.catalog_meal !== dish.meal ? " · 跨餐次搭配" : ""}</p><h3>${escape(dish.name)}</h3>
       <p class="caption">${dish.ingredients.map((i) => escape(i.name) + " " + num(i.grams) + "g").join(" · ")}</p>
-      <p class="caption">${num(dish.portions)} 份 · ${num(dish.grams)} g · ${num(dish.nutrients.kcal)} kcal</p>
+      <p class="caption">食材合计约 ${num(dish.grams)} g · ${num(dish.nutrients.kcal)} kcal</p>
     </div><button class="button" data-action="log-plan" data-meal="${dish.meal}">记一餐</button></article>`).join("")}
     ${review.length ? `<details><summary>核对每项需求</summary><div class="table-wrap"><table>
       <thead><tr><th>餐次</th><th>条件</th><th>结果</th></tr></thead>
@@ -93,11 +104,18 @@ export function planOutput(plan) {
     </table></div></details>` : ""}
     </section><section class="card"><h2 class="card-title">为什么这么搭配</h2>
     ${parser ? `<p class="caption">需求解析 · ${parser}</p>` : ""}
+    ${diagText ? `<p class="caption">${escape(diagText)}</p>` : ""}
     ${coverage.length ? `<details><summary>查看原话如何处理</summary><ul class="explanation">
-      ${coverage.map((clause) => `<li>${escape(clause.text)} · ${clauseStatus[clause.status]} · ${clauseSource[clause.source]}</li>`).join("")}
+      ${coverage.map((clause) => `<li>${escape(clause.text)} · ${clauseStatus[clause.status]} · ${clauseSource[clause.source] || ""}</li>`).join("")}
     </ul></details>` : ""}
     <p class="caption">筛选后有 ${plan.search.eligible_dishes} 道候选菜，比较了 ${num(plan.search.combinations)} 种组合。</p>
-    <ul class="explanation">${plan.explanation.map((line) => `<li>${escape(line)}</li>`).join("")}</ul></section>`;
+    <ul class="explanation">${plan.explanation.map((line) => {
+      // Old saved plans retain their original snapshots. Present their previous
+      // numeric portion wording as the actual recipe weight when reopening them.
+      const dish = plan.meals.find(d => line.startsWith(MEALS[d.meal]));
+      const display = dish ? line.replace(/\d+(?:\.\d+)?\s*份(?=[），。])/g, "约 " + num(dish.grams) + " g 食材") : line;
+      return `<li>${escape(display)}</li>`;
+    }).join("")}</ul></section>`;
 }
 
 export function plannerView(state) {
@@ -188,9 +206,9 @@ export function recordsView(records, stats, plans) {
       ${meal.entries ? num(meal.kcal) : "—"}</span></td>`).join("")}<td>${num(day.total.kcal)}</td></tr>`).join("")}
     </tbody></table></div></section>
   <section class="card"><h2 class="card-title">就餐明细</h2>${records.total ? `<div class="table-wrap"><table><thead>
-    <tr><th>日期</th><th>餐次</th><th>菜品</th><th>份数</th><th>能量</th><th>操作</th></tr></thead><tbody>
+    <tr><th>日期</th><th>餐次</th><th>菜品</th><th>食材用量</th><th>能量</th><th>操作</th></tr></thead><tbody>
     ${records.items.map((r) => `<tr><td>${r.eaten_on}</td><td>${MEALS[r.meal]}</td><td>${escape(r.dish_name)}</td>
-      <td>${num(r.portions)}</td><td>${num(r.kcal)} kcal</td><td><button class="button plain danger" data-action="delete-record"
+      <td>${num(r.grams)} g</td><td>${num(r.kcal)} kcal</td><td><button class="button plain danger" data-action="delete-record"
         data-id="${r.id}" data-value="${escape(r.dish_name)}">删除</button></td></tr>`).join("")}
     </tbody></table></div>${pages(records, "records")}` : empty("还没有就餐记录", "从已生成的饮食方案或菜品库记下实际吃过的一餐。")}</section>
   <section class="card"><h2 class="card-title">规划历史</h2>${plans.total ? `<div class="table-wrap"><table><thead>
@@ -202,10 +220,13 @@ export function recordsView(records, stats, plans) {
 }
 
 export function logForm(dish, today) {
-  return `<form id="record" data-id="${dish.dish_id ?? dish.id}"><p>${escape(dish.name)}</p>
+  const plannedPortions = dish.portions ?? 1;
+  const standardGrams = dish.standard_grams ?? dish.grams / plannedPortions;
+  return `<form id="record" data-id="${dish.dish_id ?? dish.id}" data-standard-grams="${standardGrams}" data-planned-grams="${dish.grams}" data-planned-portions="${plannedPortions}"><p>${escape(dish.name)}</p>
     <div class="form-grid"><label class="field">就餐日期<input name="eaten_on" type="date" value="${today}" max="${today}" required></label>
     <label class="field">餐次<select name="meal">${options(MEALS, dish.meal)}</select></label></div>
-    <label class="field">实际吃了几份？<input name="portions" type="number" min=".05" max="5" step=".05" value="${dish.portions ?? 1}" required></label>
+    <label class="field">实际食材用量（g）<input name="grams" type="number" min="0.1" max="${standardGrams * 5}" step="any" value="${dish.grams}" required></label>
+    <p class="caption">按这道菜的配方比例估算实际摄入营养。</p>
     ${error}<button class="button primary" type="submit">保存记录</button></form>`;
 }
 

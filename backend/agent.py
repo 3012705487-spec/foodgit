@@ -4,6 +4,7 @@ import re
 
 from .intents import (
     DietIntent, FoodVocabulary, MEAL_MARKERS, MealIntent, NO_ALLERGY, NutrientRequest, PREFERENCE_FLAGS, SELECTOR_FIELDS,
+    clause_context, SemanticChoice, DAY_SCOPE,
     UnresolvedCondition, interpret_locally, strip_lead_in,
 )
 from .nutrition import LABELS, apply_requested_ranges, calculate_targets
@@ -14,12 +15,10 @@ from .request_contract import has_conditions, request_clauses
 from .storage import Invalid
 
 
-HARD_CUE = re.compile(r"过敏|不耐受|忌口|不能(?:吃|喝|碰|有)|不(?:吃|喝|碰|放|加|含)|不要(?:吃|放|加|有)|"
-                      r"别(?:吃|放|加|碰)|避开|排除|必须|一定要|务必|不得|至少|最多|不超过|"
-                      r"不低于|不高于|以内|以下|以上|全素|蛋奶素|只吃|受不了|碰不了|得有|得吃|"
-                      r"\ballerg\w*\b|\bmust\b|\bdo not (?:eat|include)\b", re.IGNORECASE)
-SOFT_CUE = re.compile(r"尽量|最好|优先|如果可以|左右|大概|差不多")
-REQUEST_CUE = re.compile(r"吃|喝|餐|口味|营养|热量|偏好|想|希望|食谱|搭配")
+from .semantic_policy import (
+    ACTION_CUE, REQUEST_CUE, CLINICAL_CUE, literal_hard_request, ordinary_preference, culinary_attributes,
+)
+
 SCOPE_CUE = re.compile(r"全天|全日|每天|一天|日总|三餐都|所有餐次")
 MULTI_DAY = re.compile(r"(?:安排|规划|制定|生成|做|给(?:我)?)(?:一份|个|一下)?(?:接下来|未来|连续)?(?:[2-9]|十|两|二|三|四|五|六|七|八|九)天")
 
@@ -40,6 +39,9 @@ def merge_preferences(local, remote, scope="全天"):
         "nutrients": nutrients,
         "nutrient_targets": {**remote.nutrient_targets, **local.nutrient_targets},
         "require_any": local.require_any + [choice for choice in remote.require_any if choice not in local.require_any],
+        "semantic_preferences": local.semantic_preferences + [
+            choice for choice in remote.semantic_preferences if choice not in local.semantic_preferences
+        ],
         **{key: list(dict.fromkeys(getattr(local, key) + getattr(remote, key))) for key in SELECTOR_FIELDS},
         **{key: getattr(local, key) or getattr(remote, key) for key in PREFERENCE_FLAGS},
     }
@@ -57,12 +59,6 @@ def combined_intent(local, remote):
         "unresolved": local.unresolved + [condition for condition in remote.unresolved if condition not in local.unresolved],
         "clarify": list(dict.fromkeys(local.clarify + remote.clarify)),
     })
-
-
-def literal_hard_request(text):
-    if re.search(r"过敏|不耐受|不能吃|不能碰|忌口|必须|务必|不得|一定要", text):
-        return True
-    return bool(HARD_CUE.search(text) and not SOFT_CUE.search(text))
 
 
 def each_scope(intent):
@@ -114,48 +110,199 @@ def clause_issue(text, answer, *, partial=False):
         prefix = re.search(r"(?:必须|务必|一定要|不得)\s*$", text[:start])
         evidence = (prefix.group() if prefix else "") + excerpt
     return UnresolvedCondition(
-        text=excerpt, reason=answer.reason, required=answer.required or literal_hard_request(evidence),
+        text=excerpt, reason=answer.reason,
+        required=literal_hard_request(evidence) or (answer.required and not ordinary_preference(evidence)
+            and not re.search(r"尽量|最好|优先|如果可以", evidence)),
     )
 
 
-def decide_clause(text, answer, foods, recipes):
-    """Accept a grounded interpretation, fall back on a verified local one, or expose the gap."""
-    local = interpret_locally(text, foods, recipes)
+def safe_model_preferences(candidate, text, recipes, scope_hint=None):
+    """Normalize open-ended suggestions without turning them into strict requirements."""
+    ordinary = ordinary_preference(text)
+    result = candidate.model_copy(deep=True)
+    if ordinary and not DAY_SCOPE.search(text):
+        from .intents import MEAL_WORDS
+        explicit_meals = {MEAL_WORDS[m.group()] for m in MEAL_MARKERS.finditer(text)}
+        target = next(iter(explicit_meals)) if len(explicit_meals) == 1 else (scope_hint if not explicit_meals else None)
+        if target:
+            # Explicit meal context overrides a model's accidental global soft preferences.
+            target_prefs = result.meals.setdefault(target, MealIntent())
+            for field in ("flavor", "portion_size"):
+                if getattr(result, field) and not getattr(target_prefs, field):
+                    setattr(target_prefs, field, getattr(result, field))
+                setattr(result, field, None)
+            for field in ("prefer", "prefer_dishes", "avoid", "avoid_dishes", "semantic_preferences"):
+                target_prefs_value = getattr(target_prefs, field)
+                setattr(target_prefs, field, target_prefs_value + getattr(result, field))
+                setattr(result, field, [])
+            for flag in PREFERENCE_FLAGS:
+                if flag != "no_spicy":
+                    setattr(target_prefs, flag, getattr(target_prefs, flag) or getattr(result, flag))
+                    setattr(result, flag, False)
+            # Other explicitly unrelated meals must not acquire inferred soft choices.
+            for meal in list(result.meals):
+                if meal != target:
+                    wrong = result.meals[meal]
+                    if wrong.semantic_preferences:
+                        target_prefs.semantic_preferences.extend(wrong.semantic_preferences)
+                    del result.meals[meal]
+    for scope, prefs in each_scope(result):
+        # Attach the user's words, not model-generated medical assertions, to each rank list.
+        groups = []
+        for group in prefs.semantic_preferences:
+            ids = list(dict.fromkeys(key for key in group.dish_ids if key in recipes.by_id
+                                     and (scope == "day" or recipes.by_id[key]["meal"] == scope)))
+            if ids:
+                groups.append(SemanticChoice(label=text[:48], dish_ids=ids))
+        prefs.semantic_preferences = groups
+        if ordinary and not re.search(r"素食|吃素|全素|纯素|蛋奶素|动物性|忌口|不辣|无辣|不吃辣", text):
+            # Unstated absolute bans/mandatory items cannot be inferred from feelings.
+            # Demote food choices to ranking preferences, and leave nutrition to the profile.
+            if prefs.no_spicy:
+                prefs.flavor = prefs.flavor or "清淡"
+            prefs.no_spicy = False
+            prefs.diet = None
+            for hard, soft in (("require", "prefer"), ("require_dishes", "prefer_dishes"),
+                               ("exclude", "avoid"), ("exclude_dishes", "avoid_dishes")):
+                setattr(prefs, soft, list(dict.fromkeys(getattr(prefs, soft) + getattr(prefs, hard))))
+                setattr(prefs, hard, [])
+            for choice in prefs.require_any:
+                prefs.prefer = list(dict.fromkeys(prefs.prefer + choice.foods))
+                prefs.prefer_dishes = list(dict.fromkeys(prefs.prefer_dishes + choice.dishes))
+            prefs.require_any = []
+            # Do not create calorie/macro restrictions or targets from vague goals.
+            if not re.search(r"\d|[零一二两三四五六七八九十百千万]+\s*(?:千卡|大卡|克)", text):
+                prefs.nutrients = {}
+                prefs.nutrient_targets = {}
+        if ordinary and scope == "day" and not re.search(r"体重|减脂|增肌|增重|减重|减肥|瘦身|保持身材", text):
+            result.goal = None
+    return result
+
+
+def offline_semantics(text, scope_hint, recipes):
+    """Approximate common sensory/meal-experience preferences from actual recipe attributes."""
+    attrs, balanced = culinary_attributes(text)
+    if not attrs and not balanced:
+        return None
+    local = DietIntent(balanced_energy=balanced)
+    scope = scope_hint
+    markers = list(MEAL_MARKERS.finditer(text))
+    if markers:
+        from .intents import MEAL_WORDS
+        scope = MEAL_WORDS[markers[-1].group()]
+    prefs = local.meals.setdefault(scope, MealIntent()) if scope else local
+    for key, value in attrs.items():
+        setattr(prefs, key, value)
+    if any(attrs.get(key) for key in ("soft_texture", "flavor", "light_oil")):
+        ranked = {}
+        for key, dish in recipes.by_id.items():
+            if scope and dish["meal"] != scope:
+                continue
+            score = 0.0
+            if attrs.get("soft_texture"):
+                score += 3 * (key in recipes.tags["软口感"])
+                score += 0.5 * (key in recipes.tags["粥类"])
+            if attrs.get("flavor"):
+                score += 1.5 * (dish.get("flavor") == attrs["flavor"])
+            oil = sum(item["grams"] for item in dish.get("ingredients", ()) if item["category"] == "oil")
+            if attrs.get("light_oil"):
+                score += max(0, 1 - oil / 20)
+            if score > 0:
+                ranked.setdefault(dish["meal"], []).append((-score, key))
+        ids = [key for candidates in ranked.values() for _, key in sorted(candidates)[:5]]
+        if ids:
+            prefs.semantic_preferences = [SemanticChoice(label=text[:48], dish_ids=ids)]
+    return local
+
+
+def decide_clause(text, answer, foods, recipes, scope_hint=None):
+    """Use semantic candidates for ordinary wishes; never weaken actual safety constraints."""
+    local_text = (MEAL_NAMES[scope_hint] + text) if scope_hint else text
+    local = interpret_locally(local_text, foods, recipes)
     certain = local_is_grounded(local, foods, recipes)
     strict = literal_hard_request(text)
+    ordinary = ordinary_preference(text)
     excerpt = text[:140]
     if NO_ALLERGY.fullmatch(strip_lead_in(text)):
         return DietIntent(), "context", "local"
-    if MULTI_DAY.search(text):
+    if MULTI_DAY.search(text) or CLINICAL_CUE.search(text):
         issue = UnresolvedCondition(text=excerpt, reason="unsupported_scope", required=True)
         return DietIntent(unresolved=[issue]), "unresolved", "local"
     if any(issue.required for issue in local.unresolved):
         return local, "unresolved", "local"
-    if re.search(r"过敏|不耐受", text) and any(
+    if strict and any(
             name not in foods.ids for _, prefs in each_scope(local) for name in prefs.exclude):
         return local, "unresolved", "local"
     if answer and answer.intent is not None and answer.status != "context":
-        candidate = answer.intent
-        scoped = bool(MEAL_MARKERS.search(text) or SCOPE_CUE.search(text) or re.search(r"过敏|不耐受", text))
+        candidate = safe_model_preferences(answer.intent, text, recipes, scope_hint)
+        scoped = bool(scope_hint or MEAL_MARKERS.search(text) or SCOPE_CUE.search(text) or re.search(r"过敏|不耐受", text))
         local_facts = hard_facts(local, scoped=scoped, foods=foods, recipes=recipes)
         candidate_facts = hard_facts(candidate, scoped=scoped, foods=foods, recipes=recipes)
-        if certain and (local_facts != candidate_facts or candidate.clarify):
+        if certain and local_facts != candidate_facts:
             return local, "applied", "local"
-        if not strict or candidate_facts or any(issue.required for issue in candidate.unresolved):
+        # A compound statement can contain a locally verified mandatory item and
+        # an unfamiliar, ordinary wish. Do not discard the verified hard fact
+        # merely because the model decided to return only a ranking signal.
+        if (local_facts and local.clarify and
+                all(not literal_hard_request(part) and not CLINICAL_CUE.search(part) for part in local.clarify)
+                and all(all(name in foods.ids for name in prefs.exclude + prefs.require)
+                        and all(name in recipes.ids for name in prefs.exclude_dishes + prefs.require_dishes)
+                        for _, prefs in each_scope(local))
+                and any(prefs.semantic_preferences for _, prefs in each_scope(candidate))):
+            ranking = DietIntent(meals={meal: MealIntent(semantic_preferences=prefs.semantic_preferences)
+                                        for meal, prefs in candidate.meals.items() if prefs.semantic_preferences},
+                                 semantic_preferences=candidate.semantic_preferences)
+            local.clarify = []
+            return combined_intent(local, ranking), "applied", "deepseek_mixed"
+        if ordinary:
+            for _, prefs in each_scope(candidate):
+                for field, vocabulary in (("prefer", foods), ("avoid", foods),
+                                          ("prefer_dishes", recipes), ("avoid_dishes", recipes)):
+                    setattr(prefs, field, [term for term in getattr(prefs, field) if vocabulary.ids.get(term)])
+        if has_conditions(candidate) and (not strict or candidate_facts or any(issue.required for issue in candidate.unresolved)):
             if answer.status == "unresolved":
                 issue = clause_issue(text, answer, partial=True)
-                candidate = candidate.model_copy(update={"unresolved": [*candidate.unresolved, issue]})
+                candidate.unresolved.append(issue)
             elif local.unresolved:
-                candidate = candidate.model_copy(update={"unresolved": [*candidate.unresolved, *local.unresolved]})
+                candidate.unresolved.extend(issue for issue in local.unresolved if issue not in candidate.unresolved)
+            if candidate.clarify and ordinary:
+                candidate.unresolved.append(UnresolvedCondition(text=excerpt, reason="ambiguous", required=False))
+                candidate.clarify = []
+            if ordinary:
+                # A model can't make an everyday preference blocking merely by setting required=true.
+                candidate.unresolved = [issue.model_copy(update={"required": False})
+                                        for issue in candidate.unresolved]
+            if certain and candidate.clarify:
+                return local, "applied", "local"
             return candidate, "applied" if not candidate.unresolved and not candidate.clarify else "partial", "deepseek"
     if certain:
         return local, "applied", "local"
     if local.unresolved and not local.clarify:
         return local, "unresolved", "local"
-    if answer and answer.status == "context" and not strict and not REQUEST_CUE.search(text):
+    if answer and answer.status == "context" and not strict and not ACTION_CUE.search(text):
         return DietIntent(), "context", "deepseek"
     if not answer and not strict and not local.clarify and not local.unresolved and not has_conditions(local):
         return DietIntent(), "context", "local"
+    if ordinary:
+        # A safe culinary approximation is better than asking the user for a calorie number.
+        # If no proxy applies, report that gap and still honour the other plan/profile constraints.
+        guess = offline_semantics(text, scope_hint, recipes)
+        local.clarify = []
+        for _, prefs in each_scope(local):
+            prefs.exclude = [name for name in prefs.exclude if name in foods.ids]
+            prefs.exclude_dishes = [name for name in prefs.exclude_dishes if name in recipes.ids]
+        if guess:
+            return combined_intent(guess, local), "inferred", "local"
+        if answer and answer.status == "unresolved":
+            issue = clause_issue(text, answer)
+        else:
+            issue = UnresolvedCondition(text=excerpt, reason="ambiguous", required=False)
+        local.unresolved.append(issue.model_copy(update={"required": False}))
+        return local, "partial" if has_conditions(local) else "unresolved", "local"
+    if not strict and not answer and not CLINICAL_CUE.search(text):
+        # A background statement with no identifiable requirement should not stop other clauses.
+        # A clear mandatory statement was already detected above; unknown hard items stay blocked.
+        return DietIntent(unresolved=[UnresolvedCondition(text=excerpt, reason="ambiguous", required=False)]), "unresolved", "local"
     if answer and answer.status == "unresolved":
         issue = clause_issue(text, answer)
     else:
@@ -167,8 +314,10 @@ def reconcile_request(clauses, answers, local, foods, recipes):
     result = DietIntent()
     coverage = []
     active_sources = set()
+    active_meal = None
     for index, text in enumerate(clauses, 1):
-        selected, status, source = decide_clause(text, answers.get(index), foods, recipes)
+        scope_hint, active_meal = clause_context(text, active_meal)
+        selected, status, source = decide_clause(text, answers.get(index), foods, recipes, scope_hint)
         # Treat the latest explicit taste or target as the current preference.
         result = combined_intent(selected, result)
         coverage.append({
@@ -176,7 +325,7 @@ def reconcile_request(clauses, answers, local, foods, recipes):
             "conditions": selected.model_dump(exclude_defaults=True, exclude={"clarify", "unresolved"}),
         })
         if status != "context":
-            active_sources.add(source)
+            active_sources.update(("local", "deepseek") if source == "deepseek_mixed" else (source,))
 
     # A verified exclusion list can continue after a comma. Retain that protection
     # without copying numeric requirements into a different meal scope.
@@ -197,6 +346,16 @@ def reconcile_request(clauses, answers, local, foods, recipes):
         else:
             result_scopes[scope].exclude = list(dict.fromkeys(result_scopes[scope].exclude + names))
             result_scopes[scope].exclude_dishes = list(dict.fromkeys(result_scopes[scope].exclude_dishes + dishes))
+    # An explicit unknown allergen is not made safe by a model choosing different
+    # dishes. Full-message parsing may see it even if an individual clause misses it.
+    for _, prefs in each_scope(local):
+        for name in prefs.exclude:
+            if name in foods.ids or any(name in p.exclude for _, p in each_scope(result)):
+                continue
+            if any(name in text and (literal_hard_request(text) or
+                (idx > 0 and text.strip() == name and literal_hard_request(clauses[idx - 1])))
+                   for idx, text in enumerate(clauses)):
+                result.unresolved.append(UnresolvedCondition(text=name[:140], reason="missing_data", required=True))
     source = "deepseek_mixed" if active_sources == {"local", "deepseek"} else (
         "deepseek" if "deepseek" in active_sources else "local_fallback"
     )
@@ -209,7 +368,7 @@ def preference_group(foods, dishes, vocabulary, recipes):
     return {"name": "或".join((*foods, *dishes)), "ids": ingredient_ids, "dish_ids": dish_ids}
 
 
-def compile_preferences(prefs, vocabulary, recipes, unknown, notes, excluded=()):
+def compile_preferences(prefs, vocabulary, recipes, unknown, notes, excluded=(), scope="day"):
     ids = set(excluded)
     for name in prefs.exclude:
         if name not in vocabulary.ids:
@@ -251,12 +410,23 @@ def compile_preferences(prefs, vocabulary, recipes, unknown, notes, excluded=())
             else:
                 notes.append(f"菜库暂时没有「{entry['name']}」对应的候选。")
         result[key] = available
+    result["semantic_preferences"] = []
+    for group in prefs.semantic_preferences:
+        ids = list(dict.fromkeys(key for key in group.dish_ids if key in recipes.by_id and
+                                 (scope == "day" or recipes.by_id[key]["meal"] == scope)))
+        if ids:
+            result["semantic_preferences"].append({
+                "label": group.label, "dish_ids": ids,
+                "candidate_meals": sorted({recipes.by_id[key]["meal"] for key in ids}),
+            })
+        else:
+            notes.append(f"「{group.label}」没有可验证的语义候选菜品。")
     return result
 
 
 CONDITION_REASONS = {
     "missing_data": "当前菜库缺少核对这项要求的数据",
-    "unsupported_scope": "当前规划只覆盖一日三餐，每餐一道组合配方",
+    "unsupported_scope": "超出当前日常一日三餐规划范围（不提供疾病食谱或临床营养方案）",
     "ambiguous": "需要你补充可用于筛选的具体条件",
 }
 
@@ -270,30 +440,54 @@ def interpret(message, profile, ingredients, request, client=None, *, catalog=()
     coverage = []
     if MULTI_DAY.search(message):
         raise Invalid("当前规划器一次生成一日三餐。请选择其中一天要安排的餐食。")
-    if client and message.strip():
+    if CLINICAL_CUE.search(message):
+        raise Invalid("当前系统仅提供普通日常餐食规划，不能制定疾病、医嘱或特殊医疗营养方案。")
+    diagnostic = {"state": "not_configured" if client is None else "not_needed", "attempts": 0}
+    if message.strip():
         clauses = request_clauses(message)
-        answers = client.parse(message, vocabulary, recipes, clauses) if clauses else None
-        if not answers:
-            source = "local_fallback"
-        else:
+        outcome = client.parse(message, vocabulary, recipes, clauses) if client and clauses else None
+        if outcome is not None:
+            diagnostic = {"state": outcome.state, "attempts": outcome.attempts,
+                          "http_status": outcome.http_status, "repair": outcome.repair,
+                          "valid_clauses": len(outcome.answers)}
+        answers = outcome.answers if outcome else {}
+        if answers:
             parsed, source, coverage = reconcile_request(clauses, answers, local, vocabulary, recipes)
+        elif local.clarify or any(name not in vocabulary.ids for _, prefs in each_scope(local) for name in prefs.exclude):
+            # Exact rule parsing retains established hard facts; broad preferences
+            # are handled per clause without blocking the whole plan.
+            parsed, _, coverage = reconcile_request(clauses, {}, local, vocabulary, recipes)
+            source = "local_fallback" if client else "local"
+        elif client:
+            source = "local_fallback"
 
     unknown = list(parsed.clarify)
     notes = []
     for condition in parsed.unresolved:
-        detail = f"「{condition.text}」：" + CONDITION_REASONS[condition.reason]
+        reason = CONDITION_REASONS[condition.reason]
+        if not condition.required and condition.reason == "ambiguous":
+            reason = "未能精确匹配这项普通偏好，已根据其余条件及画像生成方案"
+        detail = f"「{condition.text}」：" + reason
         (unknown if condition.required else notes).append(detail)
+    for row in coverage:
+        if row["status"] == "inferred":
+            notes.append(f"「{row['text']}」按可验证的口感、口味等日常偏好近似理解（不是医学判断）。")
     excluded = set(profile["excluded_ingredients"]) | set(request["exclude"])
     intent = compile_preferences(parsed, vocabulary, recipes, unknown, notes, excluded)
     intent["meals"] = {
-        meal: compile_preferences(prefs, vocabulary, recipes, unknown, notes)
+        meal: compile_preferences(prefs, vocabulary, recipes, unknown, notes, scope=meal)
         for meal, prefs in parsed.meals.items()
     }
     if unknown:
         terms = "；".join(part[:140] for part in list(dict.fromkeys(unknown))[:5])
         message = f"这次还无法规划。请确认以下条件：{terms}。"
         if source == "local_fallback":
-            message = "DeepSeek 暂未返回可用的解析结果。" + message
+            state = diagnostic.get("state")
+            code = diagnostic.get("http_status")
+            prefix = f"DeepSeek HTTP {code}；已尝试本地解析。" if code else (
+                "DeepSeek 连接超时或失败；已尝试本地解析。" if state in {"timeout", "network_error"}
+                else "DeepSeek 暂未返回可用的解析结果。")
+            message = prefix + message
         elif source == "deepseek" and parsed.clarify:
             message = "DeepSeek 返回了需要确认的内容。" + message
         raise Invalid(message)
@@ -307,7 +501,9 @@ def interpret(message, profile, ingredients, request, client=None, *, catalog=()
         "balanced_energy": parsed.balanced_energy,
         "notes": list(dict.fromkeys(notes)),
         "interpreter": source,
+        "prompt_version": getattr(client, "prompt_version", None) if message.strip() else None,
         "interpretation_coverage": coverage,
+        "semantic_diagnostics": diagnostic,
     }
 
 
@@ -320,6 +516,8 @@ def explain(plan, intent, targets, recent):
     explanation = [f"每日能量以 {targets['energy_center']:g} kcal 为规划中心。"]
     if intent["notes"]:
         explanation.extend(intent["notes"])
+    if intent.get("semantic_preferences") or any(prefs.get("semantic_preferences") for prefs in intent["meals"].values()):
+        explanation.append("已将含蓄表达转换为真实菜品的语义候选，作为软偏好参与组合排序；实际命中情况见需求复核。")
     if intent["balanced_energy"]:
         explanation.append("本次按日常均衡三餐安排能量，并应用你的画像与明确提出的营养目标。")
     if intent["excluded_names"]:
@@ -351,6 +549,8 @@ def explain(plan, intent, targets, recent):
     for meal in plan["meals"]:
         prefs = intent["meals"].get(meal["meal"], {})
         meal_name = MEAL_NAMES[meal["meal"]]
+        if meal.get("catalog_meal", meal["meal"]) != meal["meal"]:
+            explanation.append(f"{meal_name}的原餐次菜库没有通过硬性筛选的候选，已从其他餐次选用符合条件的真实配方。")
         if prefs.get("excluded_names"):
             explanation.append(f"{meal_name}排除{summarized_names(prefs['excluded_names'])}。")
         if prefs.get("excluded_dishes"):
@@ -377,7 +577,7 @@ def explain(plan, intent, targets, recent):
             target = preference["target_kcal"]
             actual = meal["nutrients"]["kcal"]
             title = "少吃一点" if size == "smaller" else "多吃一点"
-            target_description = f"{meal_name}「{title}」的分配目标约为 {target:g} kcal，实际安排 {actual:g} kcal（{meal['portions']:g} 份）。"
+            target_description = f"{meal_name}「{title}」的分配目标约为 {target:g} kcal，实际安排 {actual:g} kcal（食材合计约 {meal['grams']:g} g）。"
             if meets_energy_preference(size, actual, target):
                 explanation.append(target_description + "符合这餐的能量偏好。")
             else:
@@ -392,9 +592,9 @@ def explain(plan, intent, targets, recent):
                     target_description += "这餐通过硬性筛选的菜品与可选份量中，没有达到该偏好目标的候选。"
                 explanation.append(target_description)
         elif intent["portion_size"] == "smaller" and meal["portions"] > 1:
-            explanation.append(f"{meal_name}实际安排 {meal['portions']:g} 份，超过了小份偏好。")
+            explanation.append(f"{meal_name}实际食材用量约 {meal['grams']:g} g，未达到小份偏好。")
         elif intent["portion_size"] == "larger" and meal["portions"] < 1.25:
-            explanation.append(f"{meal_name}实际安排 {meal['portions']:g} 份，低于大份偏好。")
+            explanation.append(f"{meal_name}实际食材用量约 {meal['grams']:g} g，未达到大份偏好。")
         meal_ids = {item["id"] for item in meal["ingredients"]}
         preferences = prefs.get("require", []) + prefs.get("prefer", [])
         matched = [group["name"] for group in preferences if matches_group(group, meal["dish_id"], meal_ids)]

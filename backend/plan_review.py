@@ -9,7 +9,7 @@ def review_plan(plan, intent, catalog):
     if sorted(meal["meal"] for meal in chosen) != sorted(MEAL_NAMES):
         raise Invalid("方案复核失败，三餐结果不完整。请重新生成。")
     recipes = {dish["id"]: dish for dish in catalog}
-    chosen_dishes = {meal["dish_id"]: meal for meal in chosen}
+    chosen_dishes = {meal["meal"]: meal for meal in chosen}
     rows = []
 
     def add(scope, rule, passed, *, required=False, actual=None):
@@ -21,11 +21,19 @@ def review_plan(plan, intent, catalog):
     actual_meals = {}
     for meal in chosen:
         recipe = recipes.get(meal["dish_id"])
-        if recipe is None or recipe["meal"] != meal["meal"]:
+        if recipe is None or recipe["meal"] != meal.get("catalog_meal", meal["meal"]):
             raise Invalid("方案复核失败，候选菜品与餐次不一致。请重新生成。")
+        if recipe["meal"] != meal["meal"]:
+            if meal["meal"] not in plan["search"].get("alternate_meals", []):
+                raise Invalid("方案复核失败，餐次替代未经规划器确认。请重新生成。")
+            recipe = dict(recipe, meal=meal["meal"])
         ingredient_ids = {item["id"] for item in recipe["ingredients"]}
         actual_amounts = {key: round(recipe[key] * meal["portions"] * 10) / 10 for key in NUTRIENTS}
-        if ingredient_ids != {item["id"] for item in meal["ingredients"]} or actual_amounts != meal["nutrients"]:
+        actual_weights = {item["id"]: round(item["grams"] * meal["portions"], 1) for item in recipe["ingredients"]}
+        if (actual_weights != {item["id"]: item["grams"] for item in meal["ingredients"]}
+                or actual_amounts != meal["nutrients"]
+                or round(recipe["grams"] * meal["portions"], 1) != meal["grams"]
+                or recipe["grams"] != meal["standard_grams"]):
             raise Invalid("方案复核失败，菜品或营养数据不一致。请重新生成。")
         actual_meals[meal["meal"]] = (recipe, ingredient_ids, actual_amounts)
     day_totals = {key: round(sum(item[2][key] for item in actual_meals.values()), 1) for key in NUTRIENTS}
@@ -49,6 +57,15 @@ def review_plan(plan, intent, catalog):
             for group in prefs.get(key, []):
                 has_choice = any(matches_group(group, dish["id"], ids) for dish, ids, _ in selected)
                 add(scope, prefix + group["name"], not has_choice if key == "avoid" else has_choice, required=required)
+        for group in prefs.get("semantic_preferences", []):
+            relevant = [dish for dish, _, _ in selected if dish["meal"] in group["candidate_meals"]]
+            if not relevant:
+                continue
+            matched = [dish["name"] for dish in relevant if dish["id"] in group["dish_ids"]]
+            actual = f"{len(matched)}/{len(relevant)} 餐命中语义候选"
+            if matched:
+                actual += "：" + "、".join(matched)
+            add(scope, "语义候选 · " + group["label"], len(matched) == len(relevant), actual=actual)
         for field, required in (("nutrients", True), ("nutrient_targets", False)):
             for key, bounds in prefs.get(field, {}).items():
                 lo, hi = bounds["min"], bounds["max"]
@@ -63,7 +80,7 @@ def review_plan(plan, intent, catalog):
             add(scope, f"口味偏好 {requested_flavor}",
                 all(dish["flavor"] == requested_flavor for dish, _, _ in selected), actual=actual)
         if prefs.get("soft_texture"):
-            flags = [chosen_dishes[dish["id"]]["soft_texture"] for dish, _, _ in selected]
+            flags = [chosen_dishes[dish["meal"]]["soft_texture"] for dish, _, _ in selected]
             add(scope, "优先软口感", all(flags))
 
         for flag, label, nutrient in (("high_protein", "高蛋白偏好", "protein"), ("low_carb", "少碳水偏好", "carbs"),
@@ -72,12 +89,12 @@ def review_plan(plan, intent, catalog):
                 rows.append({"scope": scope, "rule": label, "status": "ranked", "required": False,
                              "actual": f"{LABELS[nutrient][0]} {amounts[nutrient]:g} g"})
         if prefs.get("light_oil"):
-            oil = sum(item["grams"] * chosen_dishes[dish["id"]]["portions"]
+            oil = sum(item["grams"] * chosen_dishes[dish["meal"]]["portions"]
                       for dish, _, _ in selected for item in dish["ingredients"] if item["category"] == "oil")
             rows.append({"scope": scope, "rule": "少添加油偏好", "status": "ranked", "required": False,
                          "actual": f"配方添加油 {oil:g} g"})
         if prefs.get("more_variety"):
-            repeated = sum(chosen_dishes[dish["id"]]["recent_count"] for dish, _, _ in selected)
+            repeated = sum(chosen_dishes[dish["meal"]]["recent_count"] for dish, _, _ in selected)
             rows.append({"scope": scope, "rule": "尽量少重复近期菜品", "status": "ranked", "required": False,
                          "actual": f"入选菜品近 7 天共记录 {repeated} 次"})
 

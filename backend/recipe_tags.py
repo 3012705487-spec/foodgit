@@ -1,7 +1,10 @@
 """Resolve recipe names and preparation terms against the current catalog."""
 import re
 
-from .seed_expansion import SOFT_DISH_NAMES
+from .seed_expansion import SOFT_DISH_NAMES as EXPANSION_SOFT_NAMES
+from .seed_catalog import SOFT_DISH_NAMES as CATALOG_SOFT_NAMES
+
+SOFT_DISH_NAMES = EXPANSION_SOFT_NAMES | CATALOG_SOFT_NAMES
 
 
 TAG_PATTERNS = {
@@ -9,7 +12,7 @@ TAG_PATTERNS = {
     "汤羹类": r"汤|羹",
     "面食": r"荞麦面|拌面|面条|拉面|挂面|乌冬|吐司|面包|三明治|馒头|窝头|面饼|饼",
     "面条类": r"荞麦面|拌面|汤面|面条|拉面|挂面|乌冬|米线",
-    "饭类": r"米饭|软饭|烩饭|焖饭|拌饭|饭团|杂粮饭|小米饭|藜麦饭",
+    "饭类": r"米饭|软饭|烩饭|焖饭|拌饭|炒饭|蒸饭|饭团|杂粮饭|小米饭|藜麦饭",
     "蒸制": r"蒸",
     "炖煮": r"煮|炖|煨|焖|煲|烩|粥",
     "烤制": r"烤|焗",
@@ -29,9 +32,11 @@ class RecipeVocabulary:
     def __init__(self, catalog=()):
         self.tags = {tag: set() for tag in (*TAG_PATTERNS, "软口感")}
         self.names = {}
+        self.by_id = {}
         self.by_meal = {}
         for dish in catalog:
             name = dish["name"]
+            self.by_id[dish["id"]] = dish
             self.names.setdefault(name, set()).add(dish["id"])
             self.by_meal.setdefault(dish["meal"], []).append(name)
             text = f"{name} {dish['description']}"

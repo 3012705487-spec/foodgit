@@ -35,7 +35,7 @@ async function api(path, {method = "GET", data} = {}) {
     }
     const detail = json.detail;
     const message = typeof detail === "string" ? detail :
-      (Array.isArray(detail) ? "请检查表单项：" + detail.map(d => d.loc.slice(1).join(".")).join("、") : "操作失败，请重试。");
+      (Array.isArray(detail) ? "请检查表单项：" + detail.map(d => d.loc.slice(1).join(".")).join("、") : (response.status === 503 ? "服务暂时繁忙，请稍后重试。" : "操作失败，请重试。"));
     throw new Error(message);
   }
   return json;
@@ -194,11 +194,17 @@ document.addEventListener("submit", async (e) => {
         state.filter = {q: data.q, meal: data.meal};
         await render();
         break;
-      case "record":
-        await api("/records", {method: "POST", data: {...data, dish_id: Number(form.dataset.id), portions: Number(data.portions)}});
+      case "record": {
+        const grams = Number(data.grams);
+        const portions = grams === Number(form.dataset.plannedGrams)
+          ? Number(form.dataset.plannedPortions) : grams / Number(form.dataset.standardGrams);
+        await api("/records", {method: "POST", data: {
+          eaten_on: data.eaten_on, meal: data.meal, dish_id: Number(form.dataset.id), portions,
+        }});
         dialog.close();
         notice("就餐记录已保存");
         break;
+      }
       case "add-dish": {
         const ingredients = formData.getAll("ingredient").map((id, i) =>
           ({id: Number(id), grams: Number(formData.getAll("grams")[i])}));

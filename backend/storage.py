@@ -8,6 +8,7 @@ import time
 from pathlib import Path
 
 from .seed import DISHES, INGREDIENTS
+from .seed_catalog import DISHES as CATALOG_DISHES
 from .seed_expansion import DISHES as ADDITIONAL_DISHES
 from .seed_expansion import INGREDIENTS as ADDITIONAL_INGREDIENTS
 
@@ -40,9 +41,10 @@ class Store:
 
     @contextmanager
     def connection(self):
-        db = sqlite3.connect(self.path)
+        db = sqlite3.connect(self.path, timeout=3)
         db.row_factory = sqlite3.Row
         db.execute("PRAGMA foreign_keys = ON")
+        db.execute("PRAGMA busy_timeout = 3000")
         try:
             with db:
                 yield db
@@ -72,7 +74,7 @@ class Store:
             for name, meal, flavor, description, recipe in DISHES
         ]
         existing_dishes = {row["name"] for row in db.execute("SELECT name FROM dishes")}
-        for name, meal, flavor, description, recipe in old_recipes + ADDITIONAL_DISHES:
+        for name, meal, flavor, description, recipe in old_recipes + ADDITIONAL_DISHES + CATALOG_DISHES:
             if name in existing_dishes:
                 continue
             dish_id = db.execute(
@@ -206,8 +208,10 @@ class Store:
         with self.connection() as db:
             count = db.execute("SELECT count(*) AS total FROM intake_records WHERE user_id=?", (user_id,)).fetchone()["total"]
             rows = db.execute(
-                """SELECT id, dish_id, dish_name, eaten_on, meal, portions, kcal, protein, carbs, fat
-                   FROM intake_records WHERE user_id=? ORDER BY eaten_on DESC, id DESC LIMIT ? OFFSET ?""",
+                """SELECT r.id, r.dish_id, r.dish_name, r.eaten_on, r.meal, r.portions,
+                          n.grams * r.portions AS grams, r.kcal, r.protein, r.carbs, r.fat
+                   FROM intake_records r JOIN dish_nutrition n ON n.dish_id=r.dish_id
+                   WHERE r.user_id=? ORDER BY r.eaten_on DESC, r.id DESC LIMIT ? OFFSET ?""",
                 (user_id, size, (page - 1) * size),
             )
             return [dict(r) for r in rows], count

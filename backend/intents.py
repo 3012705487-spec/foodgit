@@ -6,7 +6,7 @@ from typing import Literal
 
 from pydantic import Field, model_validator
 
-from .models import Flavor, Goal, Input, Meal, Name
+from .models import Flavor, Goal, Input, Meal, Name, PositiveId
 from .storage import Invalid
 
 
@@ -39,6 +39,12 @@ class RequiredChoice(Input):
         return self
 
 
+class SemanticChoice(Input):
+    """Ranked alternative recipes, inferred from an open-ended culinary preference."""
+    label: Name
+    dish_ids: list[PositiveId] = Field(min_length=1, max_length=42)
+
+
 class MealIntent(Input):
     flavor: Flavor | None = None
     diet: Literal["vegetarian", "vegan"] | None = None
@@ -51,6 +57,7 @@ class MealIntent(Input):
     avoid_dishes: list[Name] = Field(default_factory=list, max_length=30)
     require_dishes: list[Name] = Field(default_factory=list, max_length=30)
     require_any: list[RequiredChoice] = Field(default_factory=list, max_length=20)
+    semantic_preferences: list[SemanticChoice] = Field(default_factory=list, max_length=8)
     nutrients: dict[Nutrient, NutrientRequest] = Field(default_factory=dict)
     nutrient_targets: dict[Nutrient, NutrientRequest] = Field(default_factory=dict)
     portion_size: Literal["smaller", "larger"] | None = None
@@ -146,6 +153,8 @@ MEAL_WORDS = {
     "晚餐": "dinner", "晚饭": "dinner", "晚上": "dinner",
 }
 MEAL_MARKERS = re.compile("(" + "|".join(MEAL_WORDS) + r")(?!\s*\d+\s*点)")
+DAY_SCOPE = re.compile(r"全天|全日|每天|每日|一天|整天|日总|三餐都|三顿都|每餐都?|所有餐次")
+GENERAL_ALLERGY = re.compile(r"过敏|不耐受")
 GOALS = {
     "maintain": r"维持(?:体重|现状)?|保持(?:体重|身材)",
     "lose": r"减脂|减重|减肥|掉秤|控制体重|瘦身|瘦下来|降低体脂(?:率)?",
@@ -215,7 +224,7 @@ LEAD_IN = re.compile(
     r"^(?:(?:因为)?我(?:最近|这段时间)?(?:刚刚?|正在|在)?(?:健完身|运动完|训练完|健身|运动|锻炼|训练)"
     r"|(?:今天)?(?:上午|下午)?(?:健身|运动|训练|锻炼)(?:之后|结束后|后)"
     r"|麻烦你|请|帮我|给我|那就|能不能|可不可以|能否|可以|今天的?|明天的?|最近|我这几天"
-    r"|我最近|我现在|我平时|我的?|全天|全日|每天|每日|一天|这一天|这次|都是|都|既|也|还"
+    r"|我最近|我现在|我平时|我的?|全天|全日|每天|每日|一天|整天|三餐都|三顿都|每餐都?|所有餐次|这一天|这次|都是|都|既|也|还"
     r"|口味(?:上|偏)?|尽量|稍微"
     r"|想(?:要|让|把)?|希望(?:能|可以)?|来份|给份|做成|安排个)\s*"
 )
@@ -432,6 +441,29 @@ def parse_clause(text, prefs, intent, vocabulary, recipes, continuing_exclusion)
     return False
 
 
+def inherited_scope(text, previous):
+    """Carry an explicitly named meal into adjacent clauses unless the text switches scope."""
+    if not previous or DAY_SCOPE.search(text) or GENERAL_ALLERGY.search(text):
+        return None
+    if any(re.fullmatch(aliases, strip_tail(strip_lead_in(text.strip()), TRAILING))
+           for aliases in GOALS.values()):
+        return None
+    # An unqualified standing exclusion is conservative: treat it as whole-day.
+    # Preparation phrasing such as "别放" may naturally continue a named meal.
+    if re.search(r"忌口|不能(?:吃|碰)|不吃|排除|避开", text) and not re.search(r"这[餐顿]|这碗|这一餐", text):
+        return None
+    return previous
+
+
+def clause_context(text, previous):
+    """Return inherited scope for a clause and the scope carried to the next clause."""
+    markers = list(MEAL_MARKERS.finditer(text))
+    if markers:
+        return None, MEAL_WORDS[markers[-1].group()]
+    scope = inherited_scope(text, previous)
+    return scope, scope
+
+
 def interpret_locally(message, vocabulary, recipes):
     text = unicodedata.normalize("NFKC", message).lower().strip()
     text = re.sub(r"(?<![\d.])\d{1,3}(?:,\d{3})+(?!\d)", lambda match: match[0].replace(",", ""), text)
@@ -439,6 +471,7 @@ def interpret_locally(message, vocabulary, recipes):
     context = []
     continuing_exclusion = False
     exclusion_scope = None
+    active_meal = None
     for clause in re.split(r"[,;。!?\n]+|但是|但|不过|另外|同时|而且|并且|[也又、](?=不|别|忌|想|希望|少盐|低盐|少油|预算)"
                            r"|(?<=减脂)(?=不吃|别放|不要)|(?<=一点)(?=不吃|别放|不要)|(?<=高蛋白)(?=低脂|低碳)"
                            r"|(?<=不舒服)(?=想|希望|能不能|可以|有没有)|(?<=没精神)(?=想|希望|能不能|可以|有没有)", text):
@@ -449,8 +482,9 @@ def interpret_locally(message, vocabulary, recipes):
         sections = MEAL_MARKERS.split(clause)
         if sections[0].strip():
             continued = continuing_exclusion and food_terms(sections[0], vocabulary, known_only=True)
-            scope = exclusion_scope if continued else None
-            prefs = intent.meals[scope] if scope else intent
+            scope = exclusion_scope if continued else inherited_scope(sections[0], active_meal)
+            prefs = intent.meals.setdefault(scope, MealIntent()) if scope else intent
+            active_meal = scope
             continuing_exclusion = parse_clause(sections[0], prefs, intent, vocabulary, recipes, continuing_exclusion)
             exclusion_scope = scope
         for marker, content in zip(sections[1::2], sections[2::2]):
@@ -458,6 +492,7 @@ def interpret_locally(message, vocabulary, recipes):
             prefs = intent.meals.setdefault(meal, MealIntent())
             continuing_exclusion = parse_clause(content, prefs, intent, vocabulary, recipes, False)
             exclusion_scope = meal
+            active_meal = meal
         if not clause.strip():
             continuing_exclusion = False
     if context and not intent.model_dump(exclude_defaults=True):

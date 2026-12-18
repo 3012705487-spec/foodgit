@@ -72,6 +72,7 @@ def main():
         print(json.dumps(counts, ensure_ascii=False))
     finally:
         docs.close()
+        target.close()
 
 
 if __name__ == "__main__":

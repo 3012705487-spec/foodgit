@@ -2,7 +2,7 @@
 from dataclasses import dataclass
 from math import ceil, floor
 
-from .seed_expansion import SOFT_DISH_NAMES
+from .recipe_tags import SOFT_DISH_NAMES
 from .storage import MEALS, NUTRIENTS, Invalid
 
 
@@ -65,6 +65,20 @@ def meets_energy_preference(size, actual, target):
     return actual <= target if size == "smaller" else actual >= target
 
 
+def semantic_cost(dish, groups):
+    """Candidate IDs are ranking signals only. Compare within the dish's own meal."""
+    cost = 0.0
+    for group in groups:
+        if dish["meal"] not in group["candidate_meals"]:
+            continue
+        if dish["id"] not in group["dish_ids"]:
+            cost += 0.85
+        else:
+            # Prefer the model's ordering, but don't treat it as a calibrated probability.
+            cost += 0.18 * group["dish_ids"].index(dish["id"]) / max(1, len(group["dish_ids"]) - 1)
+    return cost
+
+
 def build_options(catalog, goal_energy, intent, recent, food_groups):
     meals = intent.get("meals", {})
     shares = meal_share_targets(meals)
@@ -101,7 +115,10 @@ def build_options(catalog, goal_energy, intent, recent, food_groups):
             prefer_cost += 0.55
         repetition_weight = 0.21 if intent.get("more_variety") or prefs.get("more_variety") else 0.075
         flavor_weight = 0.32 if prefs.get("flavor") else 0.085
-        base_cost = (prefer_cost + flavor_weight * (dish["flavor"] != flavor)
+        semantic_groups = intent.get("semantic_preferences", []) + prefs.get("semantic_preferences", [])
+        base_cost = (prefer_cost + semantic_cost(dish, semantic_groups)
+                     + 0.10 * ("catalog_meal" in dish)
+                     + flavor_weight * (dish["flavor"] != flavor)
                      + repetition_weight * min(recent.get(dish["id"], 0), 4))
         if dish["kcal"] and prefs.get("high_protein"):
             base_cost += max(0, 0.25 - 4 * dish["protein"] / dish["kcal"])
@@ -113,7 +130,7 @@ def build_options(catalog, goal_energy, intent, recent, food_groups):
         meal_size = prefs.get("portion_size")
         default_size = intent.get("portion_size")
         preferred_portion = {"smaller": 0.75, "larger": 1.5}.get(meal_size or default_size, 1)
-        portion_weight = 0.05 if meal_size else (0.14 if default_size else 0.025)
+        portion_weight = 0.12 if meal_size else (0.14 if default_size else 0.20)
         previous_count = len(options[meal])
         for portion in PORTIONS:
             # Store the same tenths displayed for each meal, so aggregate targets and
@@ -126,6 +143,7 @@ def build_options(catalog, goal_energy, intent, recent, food_groups):
             size_cost = 1.2 * size_gap if meal_size and not meets_energy_preference(meal_size, share, shares[meal]) else 0
             cost = (base_cost + (oil_cost + carbs_cost) * portion + 0.9 * size_gap + size_cost
                     + portion_weight * abs(portion - preferred_portion)
+                    + 0.10 * (portion != 1)
                     + 2 * preferred_gap(nutrients, preferences_by_meal[meal]))
             options[meal].append(Choice(dish, portion, nutrients, cost, hits))
         eligible_count += len(options[meal]) > previous_count
@@ -156,8 +174,14 @@ def find_combination(options, targets, required_mask, preferred_mask):
     best_score = (float("inf"), float("inf"))
     checked = 0
     for breakfast in breakfasts:
+        # Sorted costs and non-negative remaining penalties provide an exact
+        # lower bound once a zero nutritional-gap combination has been found.
+        if best_score[0] == 0 and breakfast.cost + lunches[0].cost + dinners[0].cost >= best_score[1]:
+            break
         for lunch in lunches:
             pair_cost = breakfast.cost + lunch.cost
+            if best_score[0] == 0 and pair_cost + dinners[0].cost >= best_score[1]:
+                break
             pair_hits = breakfast.hits | lunch.hits
             possible_hits = pair_hits | d_mask
             if possible_hits & required_mask != required_mask:
@@ -188,7 +212,8 @@ def find_combination(options, targets, required_mask, preferred_mask):
                 if any(not low <= totals[i] <= high for i, low, high in strict):
                     continue
                 checked += 1
-                fit = cost + 1.8 * abs(totals[0] - goal) / goal + 0.18 * (preferred_mask & ~hits).bit_count()
+                repeats = 3 - len({breakfast.dish["id"], lunch.dish["id"], dinner.dish["id"]})
+                fit = cost + 1.8 * abs(totals[0] - goal) / goal + 0.18 * (preferred_mask & ~hits).bit_count() + 0.16 * repeats
                 if best_score[0] == 0 and fit >= best_score[1]:
                     continue
                 gap = sum(weight * max(low - value, value - high, 0)
@@ -204,9 +229,22 @@ def plan_meals(catalog, targets, intent, recent):
     required = intent.get("require", [])
     preferred = intent.get("prefer", [])
     options, eligible_count = build_options(catalog, targets["energy_center"], intent, recent, required + preferred)
+    # A dish's usual meal category is not a dietary restriction. Only when a
+    # meal has no hard-compatible options, look for an existing recipe from
+    # the other meal categories; run the exact same strict filters again.
+    alternates = [meal for meal, choices in options.items() if not choices]
+    if alternates:
+        cross_catalog = [
+            dict(dish, meal=meal, catalog_meal=dish["meal"])
+            for meal in alternates for dish in catalog if dish["meal"] != meal
+        ]
+        cross_options, _ = build_options(cross_catalog, targets["energy_center"], intent, recent, required + preferred)
+        for meal in alternates:
+            options[meal] = cross_options[meal]
+        eligible_count = len({c.dish["id"] for choices in options.values() for c in choices})
     missing = [MEAL_NAMES[meal] for meal, choices in options.items() if not choices]
     if missing:
-        raise Invalid(f"{'、'.join(missing)}没有符合硬性条件的配方与份量组合。请确认该餐的忌口、必选项或营养范围。")
+        raise Invalid(f"{'、'.join(missing)}在全菜库中没有符合硬性条件的配方与用量。请确认该餐的忌口、必选项或营养范围。")
 
     required_mask = (1 << len(required)) - 1
     preferred_mask = ((1 << len(preferred)) - 1) << len(required)
@@ -240,7 +278,9 @@ def plan_meals(catalog, targets, intent, recent):
         dish, portion = choice.dish, choice.portion
         meals.append({
             "dish_id": dish["id"], "name": dish["name"], "meal": dish["meal"], "flavor": dish["flavor"],
-            "description": dish["description"], "portions": portion, "grams": round(dish["grams"] * portion),
+            "description": dish["description"], "portions": portion,
+            "catalog_meal": dish.get("catalog_meal", dish["meal"]),
+            "standard_grams": dish["grams"], "grams": round(dish["grams"] * portion, 1),
             "soft_texture": dish["name"] in SOFT_DISH_NAMES,
             "image_url": dish["image_url"], "nutrients": dict(zip(NUTRIENTS, (value / 10 for value in choice.nutrients))),
             "ingredients": [{"name": item["name"], "id": item["id"], "grams": round(item["grams"] * portion, 1)}
@@ -256,5 +296,5 @@ def plan_meals(catalog, targets, intent, recent):
     return {
         "status": "closest" if deviations else "matched", "meals": meals, "totals": totals,
         "deviations": deviations, "size_preferences": size_preferences,
-        "search": {"eligible_dishes": eligible_count, "combinations": checked},
+        "search": {"eligible_dishes": eligible_count, "combinations": checked, "alternate_meals": alternates},
     }

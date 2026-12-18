@@ -4,9 +4,13 @@ from datetime import date, timedelta
 from io import BytesIO
 import os
 from pathlib import Path as FilePath
+import logging
+import sqlite3
 import re
 from typing import Annotated
 from uuid import uuid4
+
+import pymysql
 
 from fastapi import Depends, FastAPI, HTTPException, Path, Query, Request
 from fastapi.exceptions import RequestValidationError
@@ -18,6 +22,7 @@ from starlette.concurrency import run_in_threadpool
 
 from .agent import generate_plan
 from .config import Settings
+from .concurrency import PlanningJobs, ServiceBusy
 from .documents import LocalDocuments, MongoDocuments
 from .intent_client import DeepSeekIntentClient
 from .mysql import MySQLStore
@@ -26,6 +31,8 @@ from .nutrition import calculate_targets
 from .plan_service import PlanService
 from .storage import MEALS, NUTRIENTS, Invalid, Store
 
+
+logger = logging.getLogger(__name__)
 
 ROOT = FilePath(__file__).resolve().parents[1]
 MAX_UPLOAD = 5 * 1024 * 1024
@@ -89,8 +96,8 @@ def create_app(data_dir=None, settings=None):
     settings = settings or Settings.load()
     data_dir = FilePath(data_dir or os.environ.get("FOOD_DATA_DIR", ROOT / "runtime"))
     images = data_dir / "images"
-    store = MySQLStore(settings) if settings.sql_backend == "mysql" else Store(data_dir / "food.sqlite3")
-    intent_client = DeepSeekIntentClient(settings.deepseek_api_key) if settings.deepseek_api_key else None
+    # Store objects are scoped to the FastAPI instance; opened resources are cleaned up in lifespan.
+    store = None
 
     async def sync_documents(service, stop):
         while not stop.is_set():
@@ -102,26 +109,43 @@ def create_app(data_dir=None, settings=None):
 
     @asynccontextmanager
     async def lifespan(app):
+        nonlocal store
         images.mkdir(parents=True, exist_ok=True)
-        await run_in_threadpool(store.initialize)
-        if settings.mongo_uri:
-            docs = await run_in_threadpool(MongoDocuments, settings.mongo_uri, settings.mongo_database)
-        else:
-            docs = LocalDocuments(data_dir / "agent_runs")
-        service = PlanService(store, docs)
-        app.state.store = store
-        app.state.documents = docs
-        app.state.plan_service = service
+        store = MySQLStore(settings) if settings.sql_backend == "mysql" else Store(data_dir / "food.sqlite3")
+        docs = intent_client = jobs = worker = None
         stop = asyncio.Event()
-        worker = asyncio.create_task(sync_documents(service, stop))
         try:
+            await run_in_threadpool(store.initialize)
+            if settings.mongo_uri:
+                docs = await run_in_threadpool(MongoDocuments, settings.mongo_uri, settings.mongo_database)
+            else:
+                docs = LocalDocuments(data_dir / "agent_runs")
+            if settings.deepseek_api_key:
+                intent_client = DeepSeekIntentClient(settings.deepseek_api_key, max_connections=settings.plan_workers)
+            jobs = PlanningJobs(settings.plan_workers, settings.plan_queue_size, settings.plan_queue_timeout)
+            service = PlanService(store, docs)
+            app.state.store = store
+            app.state.documents = docs
+            app.state.plan_service = service
+            app.state.intent_client = intent_client
+            app.state.plan_jobs = jobs
+            worker = asyncio.create_task(sync_documents(service, stop))
             yield
         finally:
+            # Drain synchronous planning work before closing network/database resources.
+            if jobs is not None:
+                await jobs.close()
             stop.set()
-            await worker
-            docs.close()
+            if worker is not None:
+                await worker
+            if intent_client is not None:
+                await run_in_threadpool(intent_client.close)
+            if docs is not None:
+                await run_in_threadpool(docs.close)
+            if isinstance(store, MySQLStore):
+                await run_in_threadpool(store.close)
 
-    app = FastAPI(title="食序 · 饮食规划 API", version="0.2.0", lifespan=lifespan)
+    app = FastAPI(title="食序 · 饮食规划 API", version="0.3.0", lifespan=lifespan)
     bearer = HTTPBearer(auto_error=False)
 
     def session(credentials: HTTPAuthorizationCredentials | None = Depends(bearer)):
@@ -138,6 +162,24 @@ def create_app(data_dir=None, settings=None):
         if user["role"] != "admin":
             raise HTTPException(403, "只有管理员可以维护菜库。")
         return user
+
+    @app.exception_handler(ServiceBusy)
+    async def on_busy(_request, exc):
+        return JSONResponse(status_code=503, content={"detail": str(exc)}, headers={"Retry-After": "3"})
+
+    @app.exception_handler(pymysql.OperationalError)
+    async def on_mysql_error(_request, exc):
+        logger.warning("MySQL operation failed (code=%s).", exc.args[0] if exc.args else "unknown")
+        return JSONResponse(status_code=503, content={"detail": "数据库暂时不可用，请稍后重试。"},
+                            headers={"Retry-After": "3"})
+
+    @app.exception_handler(sqlite3.OperationalError)
+    async def on_sqlite_error(_request, exc):
+        if (getattr(exc, "sqlite_errorcode", 0) & 0xff) in {sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED}:
+            return JSONResponse(status_code=503, content={"detail": "数据库繁忙，请稍后重试。"},
+                                headers={"Retry-After": "3"})
+        logger.warning("SQLite operation failed (code=%s).", getattr(exc, "sqlite_errorcode", "unknown"))
+        return JSONResponse(status_code=500, content={"detail": "数据库操作失败。"})
 
     @app.exception_handler(Invalid)
     async def on_invalid(_request, exc):
@@ -157,11 +199,18 @@ def create_app(data_dir=None, settings=None):
                 databases[name] = "ok"
             except Exception:
                 databases[name] = "unavailable"
-        pending = store.pending_count() if databases["relational"] == "ok" else None
+        pending = None
+        if databases["relational"] == "ok":
+            try:
+                pending = store.pending_count()
+            except Exception:
+                databases["relational"] = "unavailable"
         return {
             "status": "ok" if all(value == "ok" for value in databases.values()) and pending == 0 else "degraded",
             "sql_store": store.kind, "plan_store": store.kind, "document_store": app.state.documents.kind,
-            "deepseek_configured": intent_client is not None,
+            "deepseek_configured": app.state.intent_client is not None,
+            "intent_prompt_version": getattr(app.state.intent_client, "prompt_version", None),
+            "planning_jobs": app.state.plan_jobs.stats(),
             "databases": databases, "pending_documents": pending, "date": date.today().isoformat(),
         }
 
@@ -217,9 +266,12 @@ def create_app(data_dir=None, settings=None):
         return await run_in_threadpool(save_image, data, images, dish_id, store)
 
     @app.post("/api/plans", status_code=201)
-    def create_plan(payload: PlanRequest, user=Depends(member)):
-        result = generate_plan(store, user["id"], payload.model_dump(), client=intent_client)
-        return app.state.plan_service.save(user["id"], result)
+    async def create_plan(payload: PlanRequest, user=Depends(member)):
+        def execute():
+            result = generate_plan(store, user["id"], payload.model_dump(), client=app.state.intent_client)
+            return app.state.plan_service.save(user["id"], result)
+
+        return await app.state.plan_jobs.run(execute)
 
     @app.get("/api/plans")
     def plans(user=Depends(member), page: PAGE = 1, size: SIZE = 8):
