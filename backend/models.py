@@ -1,7 +1,7 @@
 from datetime import date
 from typing import Annotated, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, StringConstraints
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
 
 Meal = Literal["breakfast", "lunch", "dinner"]
 Flavor = Literal["清淡", "家常", "微辣"]
@@ -42,6 +42,56 @@ class Record(Input):
     meal: Meal
     eaten_on: date
     portions: float = Field(gt=0, le=5)
+    plan_id: str | None = Field(default=None, pattern=r"^[0-9a-f]{32}$")
+    plan_meal: Meal | None = None
+
+    @model_validator(mode="after")
+    def plan_fields(self):
+        if (self.plan_id is None) != (self.plan_meal is None):
+            raise ValueError("方案编号与原餐次必须同时填写。")
+        return self
+
+
+class ActualRecord(Input):
+    """A correction or new actual meal, independent of the historical plan."""
+    kind: Literal["catalog", "custom", "skipped"]
+    meal: Meal
+    eaten_on: date
+    dish_id: PositiveId | None = None
+    grams: float | None = Field(default=None, gt=0, le=10000)
+    name: str | None = Field(default=None, min_length=1, max_length=240)
+    amount_note: str | None = Field(default=None, max_length=160)
+    kcal: float | None = Field(default=None, ge=0, le=100000)
+    protein: float | None = Field(default=None, ge=0, le=10000)
+    carbs: float | None = Field(default=None, ge=0, le=10000)
+    fat: float | None = Field(default=None, ge=0, le=10000)
+
+    @model_validator(mode="after")
+    def validate_kind(self):
+        manual_values = (self.name, self.amount_note, self.kcal, self.protein, self.carbs, self.fat)
+        if self.kind == "catalog":
+            if self.dish_id is None or self.grams is None or any(v is not None for v in manual_values):
+                raise ValueError("请选择真实菜品并填写实际克数。")
+        elif self.kind == "custom":
+            if not self.name or self.dish_id is not None:
+                raise ValueError("请填写自定义餐食名称，不需要选择菜库菜品。")
+        elif self.dish_id is not None or self.grams is not None or any(v is not None for v in manual_values):
+            raise ValueError("未进食记录不能包含菜品或摄入量。")
+        return self
+
+
+class NewUser(Input):
+    username: str = Field(min_length=1, max_length=40)
+    display_name: Name
+    password: str = Field(min_length=8, max_length=128)
+
+
+class UserEnabled(Input):
+    enabled: bool
+
+
+class ResetPassword(Input):
+    password: str = Field(min_length=8, max_length=128)
 
 
 class RecipeIngredient(Input):

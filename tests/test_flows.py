@@ -35,6 +35,17 @@ def applied(number, **intent):
     return {"id": number, "status": "applied", "intent": intent}
 
 
+def setUpModule():
+    global explanation_patch
+    explanation_patch = patch("backend.intent_client.DeepSeekIntentClient.explain_plan",
+                              return_value=(None, {"state": "invalid_output", "attempts": 1}))
+    explanation_patch.start()
+
+
+def tearDownModule():
+    explanation_patch.stop()
+
+
 class FoodFlows(unittest.TestCase):
     def setUp(self):
         root = (Path(__file__).resolve().parents[1] / "runtime").resolve()
@@ -58,7 +69,7 @@ class FoodFlows(unittest.TestCase):
         try:
             store.initialize(seed=False)
             with store.connection() as db:
-                for table in ("document_outbox", "plan_meals", "plans", "intake_records", "intake_daily_meals",
+                for table in ("document_deletions", "seed_recipes", "intake_record_weights", "disabled_users", "document_outbox", "plan_meals", "plans", "manual_intake_records", "intake_records", "intake_daily_meals",
                               "sessions", "profile_exclusions", "dish_ingredients", "dishes", "profiles", "ingredients", "users"):
                     db.execute(f"DELETE FROM {table}")
         finally:
@@ -95,13 +106,13 @@ class FoodFlows(unittest.TestCase):
         self.assertFalse(forbidden & selected)
         self.assertAlmostEqual(plan["totals"]["kcal"], sum(d["nutrients"]["kcal"] for d in plan["meals"]), delta=.2)
         self.assertEqual(self.client.get("/api/plans/" + plan["id"], headers=self.member).json(), plan)
-        self.assertEqual(self.client.get("/api/plans/" + plan["id"], headers=self.sign_in("admin")).status_code, 404)
+        self.assertEqual(self.client.get("/api/plans/" + plan["id"], headers=self.sign_in("admin")).status_code, 403)
         trace = self.client.get("/api/plans/" + plan["id"] + "/trace", headers=self.member)
         self.assertEqual(trace.status_code, 200)
         self.assertEqual(trace.json()["intent"], plan["intent"])
         self.assertEqual(trace.json()["tool_calls"], plan["tools"])
         self.assertEqual(self.client.get("/api/plans/" + plan["id"] + "/trace",
-                                         headers=self.sign_in("admin")).status_code, 404)
+                                         headers=self.sign_in("admin")).status_code, 403)
 
     def test_natural_request_combines_meal_food_and_daily_targets(self):
         response = self.client.post("/api/plans", headers=self.member, json={"message": (
@@ -238,7 +249,7 @@ class FoodFlows(unittest.TestCase):
         res = self.client.post("/api/records", json=meal, headers=self.member)
         self.assertEqual(res.status_code, 201, res.text)
         record_url = "/api/records/" + str(res.json()["id"])
-        self.assertEqual(self.client.delete(record_url, headers=admin).status_code, 404)
+        self.assertEqual(self.client.delete(record_url, headers=admin).status_code, 403)
         data = self.client.get("/api/stats", headers=self.member).json()
         self.assertEqual(data["records"], 1)
         self.assertEqual(data["days"][-1]["meals"]["breakfast"]["entries"], 1)

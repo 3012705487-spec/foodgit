@@ -46,6 +46,7 @@ class SemanticChoice(Input):
 
 
 class MealIntent(Input):
+    skip_meal: bool = False
     flavor: Flavor | None = None
     diet: Literal["vegetarian", "vegan"] | None = None
     exclude: list[Name] = Field(default_factory=list, max_length=100)
@@ -148,12 +149,76 @@ class FoodVocabulary:
 
 
 MEAL_WORDS = {
-    "早餐": "breakfast", "早饭": "breakfast", "早上": "breakfast", "早晨": "breakfast",
+    "早餐": "breakfast", "早饭": "breakfast", "早上": "breakfast", "早晨": "breakfast", "今早": "breakfast", "明早": "breakfast",
     "午餐": "lunch", "午饭": "lunch", "中午": "lunch",
-    "晚餐": "dinner", "晚饭": "dinner", "晚上": "dinner",
+    "晚餐": "dinner", "晚饭": "dinner", "晚上": "dinner", "今晚": "dinner", "明晚": "dinner",
 }
 MEAL_MARKERS = re.compile("(" + "|".join(MEAL_WORDS) + r")(?!\s*\d+\s*点)")
+SKIP_COMMAND = re.compile(
+    r"(?:先|暂时|这次|就|我|今天|明天|后天|一定|必须|也|都|可以|不用|无需)*"
+    r"(?:(?:不(?:想|准备|打算|计划|要|再|用)?|没打算|别|不要)(?:吃(?:饭|东西|餐食|这(?:一)?[餐顿])?|安排(?:饭菜|餐食|这(?:一)?[餐顿])?|规划(?:这(?:一)?[餐顿])?)"
+    r"|(?:不用|无需)(?:吃饭|吃东西|安排(?:饭菜|餐食)?|规划|准备(?:饭菜|餐食)?)?"
+    r"|(?:跳过|省略|取消|略过)(?:这(?:一)?[餐顿])?|空着|不安排|不规划|不需要安排|不想进食|不进食)"
+    r"(?:了|吧|就行|就好|即可|可以吗|吗|呢|一下)*"
+)
+def normalize_skip_order(text):
+    # "不吃早餐" / "跳过午餐" -> "早餐不安排" / "午餐不安排".
+    # The meal must end the clause: "不吃早餐的鸡蛋" is not a skip.
+    meal_name = r"(?:早餐|早饭|午餐|午饭|晚餐|晚饭)"
+    names = rf"({meal_name}(?:\s*[、和及与跟]\s*{meal_name}){{0,2}})"
+    return re.sub(r"(?:不(?:想|打算|准备|要)?吃|别吃|不用安排|不安排|不规划|不要规划|不要安排|跳过|省略|取消|略过)" + names +
+                  r"(?=\s*(?:了|吧|就行|就好|即可|吗)?\s*(?:[,，;；。!！?？\n]|$|但是|不过|另外|同时))",
+                  lambda m: "，".join(x.group() + "不安排" for x in MEAL_MARKERS.finditer(m.group(1))), text)
+
 DAY_SCOPE = re.compile(r"全天|全日|每天|每日|一天|整天|日总|三餐都|三顿都|每餐都?|所有餐次")
+# Distributive scope is different from a daily total or an unspecified wish.
+# Expand shared meal subjects into explicit, independent clauses before either
+# the local parser or the LLM sees the numbered clauses.
+ALL_MEAL_SUBJECT = r"(?:一日三餐|三餐|三顿(?:饭)?|每(?:一)?(?:餐|顿)(?:饭)?|所有餐次|早中晚(?:三餐|餐|饭)?|早午晚(?:三餐|餐|饭)?)"
+NAMED_MEAL = r"(?:早餐|早饭|早上|早晨|今早|明早|午餐|午饭|中午|晚餐|晚饭|晚上|今晚|明晚)"
+MEAL_LIST = rf"{NAMED_MEAL}(?:\s*(?:[、，,/和及与跟]|以及|还有)?\s*{NAMED_MEAL}){{1,2}}"
+DISTRIBUTIVE_SCOPE = re.compile(
+    rf"(?P<subject>{MEAL_LIST}|{ALL_MEAL_SUBJECT})\s*(?:我|我们)?\s*(?P<quant>都|均|全部|统统|各自|各|分别)?"
+    r"(?=\s*(?:想|希望|打算|计划|要|必须|一定|务必|需要|吃|喝|有|含|包含|安排|搭配|优先|最好|尽量|不|别|少|多|清淡|微辣|家常|全素|蛋奶素|高蛋白|低脂|低碳|热量|能量|蛋白质|碳水|脂肪))"
+)
+SCOPE_END = re.compile(r"[,，;；。!！?？\n]+|但是|不过|另外|同时|而且|并且")
+def expand_meal_scopes(message):
+    """Distribute a shared predicate, while retaining aggregate daily conditions.
+    
+    E.g. 每餐想吃牛肉 -> 早餐想吃牛肉，午餐想吃牛肉，晚餐想吃牛肉.
+    Bare 三餐热量 / 一日三餐总热量 are daily quantities, not three copies.
+    """
+    result = []
+    pos = 0
+    for match in DISTRIBUTIVE_SCOPE.finditer(message):
+        if match.start() < pos:
+            continue
+        end_match = SCOPE_END.search(message, match.end())
+        end = end_match.start() if end_match else len(message)
+        body = message[match.end():end].strip()
+        subject = match["subject"]
+        if not body or (not match["quant"] and not subject.startswith("每")
+                        and not re.search(NAMED_MEAL, subject)
+                        and re.match(r"(?:总|热量|能量|蛋白质|碳水|脂肪)", body)):
+            continue
+        # Do not consume a second independently named meal.
+        later = MEAL_MARKERS.search(body)
+        if later:
+            body = body[:later.start()].rstrip()
+            end = match.end() + later.start()
+        if not body:
+            continue
+        named = [MEAL_WORDS[m.group()] for m in MEAL_MARKERS.finditer(subject)]
+        meals = list(dict.fromkeys(named)) if named else ["breakfast", "lunch", "dinner"]
+        labels = {"breakfast": "早餐", "lunch": "午餐", "dinner": "晚餐"}
+        result.append(message[pos:match.start()])
+        result.append(",".join(labels[meal] + body for meal in meals))
+        if end < len(message) and not SCOPE_END.match(message, end):
+            result.append(",")
+        pos = end
+    result.append(message[pos:])
+    return "".join(result)
+
 GENERAL_ALLERGY = re.compile(r"过敏|不耐受")
 GOALS = {
     "maintain": r"维持(?:体重|现状)?|保持(?:体重|身材)",
@@ -223,10 +288,10 @@ EMPTY_COMMAND = (
 LEAD_IN = re.compile(
     r"^(?:(?:因为)?我(?:最近|这段时间)?(?:刚刚?|正在|在)?(?:健完身|运动完|训练完|健身|运动|锻炼|训练)"
     r"|(?:今天)?(?:上午|下午)?(?:健身|运动|训练|锻炼)(?:之后|结束后|后)"
-    r"|麻烦你|请|帮我|给我|那就|能不能|可不可以|能否|可以|今天的?|明天的?|最近|我这几天"
+    r"|麻烦你|请|帮我|给我|那就|能不能|可不可以|能否|可以|今天的?|明天的?|后天的?|最近|我这几天"
     r"|我最近|我现在|我平时|我的?|全天|全日|每天|每日|一天|整天|三餐都|三顿都|每餐都?|所有餐次|这一天|这次|都是|都|既|也|还"
-    r"|口味(?:上|偏)?|尽量|稍微"
-    r"|想(?:要|让|把)?|希望(?:能|可以)?|来份|给份|做成|安排个)\s*"
+    r"|(?:一日)?三餐(?=总|热量|能量|蛋白质|碳水|脂肪)|口味(?:上|偏)?|尽量|稍微"
+    r"|想(?:要|让|把)?|希望(?:能|可以)?|打算|计划|采用|来份|给份|做成|安排个)\s*"
 )
 TRAILING = re.compile(r"(?:一点儿?|一些|为主|点儿?|些|点|吗|吧|啦|呢|谢谢|就行|就好|可以吗|行不行|的话)$")
 FOOD_TRAILING = re.compile(r"(?:的(?:菜|食物|东西)|即可|可以吗|就行|就好|最好|吧|吗)$")
@@ -238,7 +303,7 @@ NEGATION_SUFFIX = re.compile(r"(?:我)?(?:一概|都|也)?(?:吃不了|不能吃
 REQUIRED = re.compile(r"^(?:必需|必须|一定(?:得|要)|至少(?:有)?一餐(?:要|得)?|需要有|要有)(?:安排|吃到?|喝|加|有)?(?:一点|一种)?")
 PREFERRED = re.compile(
     r"^(?:想要|更想|想|喜欢|优先|最好(?:能|是)?|多(?:吃|安排|加|来)|能吃到|可以(?:安排|加|吃)?"
-    r"|加|搭配|配|吃|喝|用|有|要|来)(?:吃|喝|用)?(?:一点儿?|一些|点|些|一?个|一?份)?"
+    r"|安排|推荐|选择|选|加|搭配|配|吃|喝|用|有|要|来)(?:吃|喝|用)?(?:一点儿?|一些|点|些|一?个|一?份)?"
 )
 
 QUANTITY = re.compile(
@@ -339,6 +404,9 @@ def apply_food_or_recipe(prefs, field, text, vocabulary, recipes, *, allow_unkno
 def parse_clause(text, prefs, intent, vocabulary, recipes, continuing_exclusion):
     original = text.strip()
     command = strip_lead_in(original)
+    if prefs is not intent and SKIP_COMMAND.fullmatch(command):
+        prefs.skip_meal = True
+        return False
     for size, aliases in PORTION_WORDS.items():
         if re.fullmatch(aliases, command):
             prefs.portion_size = size
@@ -465,7 +533,7 @@ def clause_context(text, previous):
 
 
 def interpret_locally(message, vocabulary, recipes):
-    text = unicodedata.normalize("NFKC", message).lower().strip()
+    text = expand_meal_scopes(normalize_skip_order(unicodedata.normalize("NFKC", message).lower().strip()))
     text = re.sub(r"(?<![\d.])\d{1,3}(?:,\d{3})+(?!\d)", lambda match: match[0].replace(",", ""), text)
     intent = DietIntent()
     context = []

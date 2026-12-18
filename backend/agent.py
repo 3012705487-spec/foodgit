@@ -9,6 +9,7 @@ from .intents import (
 )
 from .nutrition import LABELS, apply_requested_ranges, calculate_targets
 from .plan_review import review_plan
+from .plan_explanation import build_explanation
 from .planner import MEAL_NAMES, matches_group, meets_energy_preference, plan_meals
 from .recipe_tags import RecipeVocabulary
 from .request_contract import has_conditions, request_clauses
@@ -34,6 +35,7 @@ def merge_preferences(local, remote, scope="全天"):
         nutrients[key] = NutrientRequest(min=low, max=high)
     return {
         "flavor": local.flavor or remote.flavor,
+        "skip_meal": local.skip_meal or remote.skip_meal,
         "diet": "vegan" if "vegan" in {local.diet, remote.diet} else local.diet or remote.diet,
         "portion_size": local.portion_size or remote.portion_size,
         "nutrients": nutrients,
@@ -70,7 +72,7 @@ def hard_facts(intent, *, scoped, foods, recipes):
     facts = set()
     for scope, prefs in each_scope(intent):
         location = scope if scoped else ""
-        for key in ("no_spicy", "diet"):
+        for key in ("no_spicy", "diet", "skip_meal"):
             if value := getattr(prefs, key):
                 facts.add((location, key, value))
         for key in ("exclude", "exclude_dishes", "require", "require_dishes"):
@@ -85,6 +87,14 @@ def hard_facts(intent, *, scoped, foods, recipes):
         for nutrient, bounds in prefs.nutrients.items():
             facts.add((location, nutrient, bounds.min, bounds.max))
     return facts
+
+
+def positive_food_facts(intent, foods, recipes):
+    # Recognized literal preferences are scope-sensitive, just like hard facts.
+    return {(scope, key, tuple(sorted(vocabulary.ids[term])))
+            for scope, prefs in each_scope(intent)
+            for key, vocabulary in (("prefer", foods), ("prefer_dishes", recipes))
+            for term in getattr(prefs, key) if vocabulary.ids.get(term)}
 
 
 def local_is_grounded(intent, foods, recipes):
@@ -235,10 +245,19 @@ def decide_clause(text, answer, foods, recipes, scope_hint=None):
         return local, "unresolved", "local"
     if answer and answer.intent is not None and answer.status != "context":
         candidate = safe_model_preferences(answer.intent, text, recipes, scope_hint)
+        candidate.skip_meal = False
+        for scope, prefs in candidate.meals.items():
+            prefs.skip_meal = bool(local.meals.get(scope) and local.meals[scope].skip_meal)
         scoped = bool(scope_hint or MEAL_MARKERS.search(text) or SCOPE_CUE.search(text) or re.search(r"过敏|不耐受", text))
         local_facts = hard_facts(local, scoped=scoped, foods=foods, recipes=recipes)
         candidate_facts = hard_facts(candidate, scoped=scoped, foods=foods, recipes=recipes)
         if certain and local_facts != candidate_facts:
+            return local, "applied", "local"
+        # The LLM may recognize the ingredient but put it in only one meal or
+        # turn a direct meal request into a whole-day suggestion. Keep exact
+        # recognized food choices and their explicit scopes in that case.
+        literal_foods = positive_food_facts(local, foods, recipes)
+        if certain and literal_foods and literal_foods != positive_food_facts(candidate, foods, recipes):
             return local, "applied", "local"
         # A compound statement can contain a locally verified mandatory item and
         # an unfamiliar, ordinary wish. Do not discard the verified hard fact
@@ -383,7 +402,7 @@ def compile_preferences(prefs, vocabulary, recipes, unknown, notes, excluded=(),
             unknown.append(f"菜库无法核对要排除的菜品或做法「{name}」")
         dish_ids.update(recipes.ids.get(name, ()))
 
-    result = prefs.model_dump(include={"flavor", "diet", "nutrients", "nutrient_targets", "portion_size", *PREFERENCE_FLAGS})
+    result = prefs.model_dump(include={"flavor", "diet", "nutrients", "nutrient_targets", "portion_size", "skip_meal", *PREFERENCE_FLAGS})
     if prefs.soft_texture and prefs.light_oil and not prefs.flavor:
         result["flavor"] = "清淡"
     result.update(
@@ -461,6 +480,10 @@ def interpret(message, profile, ingredients, request, client=None, *, catalog=()
         elif client:
             source = "local_fallback"
 
+    for meal, prefs in local.meals.items():
+        if prefs.skip_meal:
+            parsed.meals.setdefault(meal, MealIntent()).skip_meal = True
+    parsed.skip_meal = False
     unknown = list(parsed.clarify)
     notes = []
     for condition in parsed.unresolved:
@@ -478,6 +501,9 @@ def interpret(message, profile, ingredients, request, client=None, *, catalog=()
         meal: compile_preferences(prefs, vocabulary, recipes, unknown, notes, scope=meal)
         for meal, prefs in parsed.meals.items()
     }
+    # Explicit meal-local food desires are optimized individually, not as a daily union.
+    for meal, prefs in intent["meals"].items():
+        prefs["explicit_food_preferences"] = prefs["prefer"]
     if unknown:
         terms = "；".join(part[:140] for part in list(dict.fromkeys(unknown))[:5])
         message = f"这次还无法规划。请确认以下条件：{terms}。"
@@ -517,8 +543,11 @@ def explain(plan, intent, targets, recent):
     if intent["notes"]:
         explanation.extend(intent["notes"])
     if intent.get("semantic_preferences") or any(prefs.get("semantic_preferences") for prefs in intent["meals"].values()):
-        explanation.append("已将含蓄表达转换为真实菜品的语义候选，作为软偏好参与组合排序；实际命中情况见需求复核。")
-    if intent["balanced_energy"]:
+        explanation.append("已将含蓄表达转换为真实菜品的语义候选，作为软偏好参与组合排序；实际命中情况见下方搭配说明。")
+    if plan.get("skipped_meals"):
+        names = "、".join(MEAL_NAMES[m] for m in plan["skipped_meals"])
+        explanation.append(f"本次按你的要求不安排{names}，仅规划其余餐次；未安排不代表建议不进食。全天参考目标不变，不强制把未安排餐次的能量转移到其他餐。")
+    elif intent["balanced_energy"]:
         explanation.append("本次按日常均衡三餐安排能量，并应用你的画像与明确提出的营养目标。")
     if intent["excluded_names"]:
         explanation.append(f"全天排除{summarized_names(intent['excluded_names'])}。")
@@ -550,7 +579,7 @@ def explain(plan, intent, targets, recent):
         prefs = intent["meals"].get(meal["meal"], {})
         meal_name = MEAL_NAMES[meal["meal"]]
         if meal.get("catalog_meal", meal["meal"]) != meal["meal"]:
-            explanation.append(f"{meal_name}的原餐次菜库没有通过硬性筛选的候选，已从其他餐次选用符合条件的真实配方。")
+            explanation.append(f"{meal_name}的原餐次候选不能充分满足规划条件，已从其他餐次选用符合条件的真实配方。")
         if prefs.get("excluded_names"):
             explanation.append(f"{meal_name}排除{summarized_names(prefs['excluded_names'])}。")
         if prefs.get("excluded_dishes"):
@@ -611,12 +640,12 @@ def explain(plan, intent, targets, recent):
         selected = chosen_ids.intersection(group["ids"]) or chosen_dishes.intersection(group["dish_ids"])
         (liked if selected else unselected).append(group["name"])
     if liked:
-        explanation.append(f"三餐包含偏好的{'、'.join(liked)}。")
+        explanation.append(f"全天方案至少一餐包含偏好的{'、'.join(liked)}。")
     if unselected:
         explanation.append(f"本次方案未包含偏好的{'、'.join(unselected)}。")
     if recent:
         explanation.append(f"参与排序的近 7 天饮食记录共 {sum(recent.values())} 条，优先减少重复菜品。")
-    if plan["deviations"]:
+    if plan["deviations"] and not plan.get("skipped_meals"):
         misses = "、".join(item["label"] for item in plan["deviations"])
         explanation.append(f"这份近似方案的{misses}超出推荐区间，详情见上方营养指标。")
     return explanation
@@ -636,9 +665,11 @@ def generate_plan(store, user_id, request, today=None, *, client=None):
     recent = store.recent_dishes(user_id, (today - timedelta(days=6)).isoformat(), today.isoformat())
     plan = plan_meals(catalog, targets, intent, recent)
     review = review_plan(plan, intent, catalog)
+    explanation = explain(plan, intent, targets, recent)
+    detail, diagnostics = build_explanation(plan, intent, targets, review, explanation, request["message"], client)
     return {
         **plan, "request": request["message"], "intent": intent, "targets": targets,
         "review": review,
-        "explanation": explain(plan, intent, targets, recent),
-        "tools": ["interpret_request", "calculate_targets", "plan_meals", "review_plan"],
+        "explanation": explanation, "explanation_detail": detail, "explanation_diagnostics": diagnostics,
+        "tools": ["interpret_request", "calculate_targets", "plan_meals", "review_plan", "explain_plan"],
     }

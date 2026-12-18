@@ -20,6 +20,17 @@ from backend.mysql import MySQLStore
 from backend.mysql_pool import MySQLPool
 
 
+def setUpModule():
+    global explanation_patch
+    explanation_patch = patch("backend.intent_client.DeepSeekIntentClient.explain_plan",
+                              return_value=(None, {"state": "invalid_output", "attempts": 1}))
+    explanation_patch.start()
+
+
+def tearDownModule():
+    explanation_patch.stop()
+
+
 class JobsTests(unittest.IsolatedAsyncioTestCase):
     async def test_queue_timeout_and_cancelled_caller_do_not_free_running_worker(self):
         jobs = PlanningJobs(1, 1, 0.15)

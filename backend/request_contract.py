@@ -4,7 +4,7 @@ from typing import Literal
 
 from pydantic import Field, ValidationError, model_validator
 
-from .intents import DietIntent
+from .intents import DietIntent, expand_meal_scopes, normalize_skip_order
 from .models import Input
 
 
@@ -44,6 +44,7 @@ def has_conditions(intent):
 
 
 def request_clauses(text):
+    text = expand_meal_scopes(normalize_skip_order(text))
     # Keep commas inside standard thousands separators, and leave food list punctuation intact.
     text = re.sub(r"(?<![\d.])\d{1,3}(?:[,，]\d{3})+(?!\d)", lambda match: re.sub(r"[,，]", "", match[0]), text)
     return [part.strip() for part in re.split(r"[,，;；。!！?？\n]+|但是|不过|另外|同时|而且|并且|但(?=必须|不|别|要|只|全天|早餐|早饭|午饭|午餐|晚饭|晚餐)", text) if part.strip()]

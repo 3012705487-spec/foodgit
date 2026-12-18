@@ -18,6 +18,17 @@ def clause(number, **intent):
     return {"id": number, "status": "applied", "intent": intent}
 
 
+def setUpModule():
+    global explanation_patch
+    explanation_patch = patch("backend.intent_client.DeepSeekIntentClient.explain_plan",
+                              return_value=(None, {"state": "invalid_output", "attempts": 1}))
+    explanation_patch.start()
+
+
+def tearDownModule():
+    explanation_patch.stop()
+
+
 class RequestChain(unittest.TestCase):
     def setUp(self):
         folder = self.enterContext(TemporaryDirectory())
@@ -55,7 +66,7 @@ class RequestChain(unittest.TestCase):
                 self.assertGreater(result["totals"]["kcal"], 500)
                 self.assertLessEqual(result["meals"][-1]["nutrients"]["kcal"], 500)
                 self.assertNotIn("花生", {i["name"] for meal in result["meals"] for i in meal["ingredients"]})
-                self.assertEqual(len(result["intent"]["interpretation_coverage"]), 3)
+                self.assertEqual(len(result["intent"]["interpretation_coverage"]), 5 if "三顿都" in text else 3)
                 self.assertTrue(all(row["status"] == "met" for row in result["review"] if row["required"]))
 
     def test_invalid_duplicate_or_missing_model_clause_cannot_drop_allergy(self):

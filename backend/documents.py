@@ -17,6 +17,9 @@ def agent_document(plan):
         "tool_calls": plan["tools"], "search": plan["search"],
         "explanation": plan["explanation"], "status": plan["status"],
         "review": plan.get("review", []),
+        "explanation_detail": plan.get("explanation_detail"),
+        "explanation_diagnostics": plan.get("explanation_diagnostics"),
+        **({"skipped_meals": plan["skipped_meals"]} if plan.get("skipped_meals") else {}),
     }
 
 
@@ -37,6 +40,9 @@ class LocalDocuments:
     def get(self, user_id, plan_id):
         path = self.root / str(user_id) / f"{plan_id}.json"
         return self.read(path) if path.is_file() else None
+
+    def delete(self, user_id, plan_id):
+        (self.root / str(user_id) / f"{plan_id}.json").unlink(missing_ok=True)
 
     @staticmethod
     def read(path):
@@ -70,6 +76,9 @@ class MongoDocuments:
 
     def get(self, user_id, plan_id):
         return self.collection.find_one({"user_id": user_id, "id": plan_id}, {"_id": 0})
+
+    def delete(self, user_id, plan_id):
+        self.collection.delete_one({"user_id": user_id, "id": plan_id})
 
     def ping(self):
         self.client.admin.command("ping")

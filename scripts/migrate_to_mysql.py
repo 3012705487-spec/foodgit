@@ -22,6 +22,9 @@ def migrate(source, plan_root, target, legacy_mongo=None):
     with sqlite3.connect(source_uri, uri=True) as old:
         old.row_factory = sqlite3.Row
         rows_by_table = {table: [dict(row) for row in old.execute(f"SELECT * FROM {table}")] for table in TABLES}
+        for table in ("disabled_users", "seed_recipes", "intake_record_weights", "manual_intake_records"):
+            if old.execute("SELECT 1 FROM sqlite_master WHERE name=? AND type='table'", (table,)).fetchone():
+                rows_by_table[table] = [dict(row) for row in old.execute(f"SELECT * FROM {table}")]
         has_plans = old.execute("SELECT 1 FROM sqlite_master WHERE name='plans'").fetchone()
         plans = [json.loads(row["snapshot"]) for row in old.execute("SELECT snapshot FROM plans")] if has_plans else []
     plans.extend(json.loads(path.read_text(encoding="utf-8")) for path in plan_root.glob("*/*.json"))
@@ -31,7 +34,7 @@ def migrate(source, plan_root, target, legacy_mongo=None):
     target.initialize(seed=False)
     with target.connection() as db:
         # Refuse to merge two independently edited catalogs that may share IDs.
-        for table in TABLES:
+        for table in rows_by_table:
             if db.execute(f"SELECT COUNT(*) AS total FROM {table}").fetchone()["total"]:
                 raise RuntimeError("迁移目标必须为空，请使用新的 FOOD_MYSQL_DATABASE。")
         for table, rows in rows_by_table.items():
@@ -41,6 +44,7 @@ def migrate(source, plan_root, target, legacy_mongo=None):
                 placeholders = ",".join("?" for _ in columns)
                 db.executemany(f"INSERT INTO {table} ({fields}) VALUES ({placeholders})",
                                [tuple(row[name] for name in columns) for row in rows])
+        target.upgrade(db)
         # Trigger updates rebuild daily statistics while records are imported.
         for plan in plans_by_id.values():
             target.insert_plan(db, plan)

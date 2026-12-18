@@ -7,7 +7,7 @@ from pathlib import Path as FilePath
 import logging
 import sqlite3
 import re
-from typing import Annotated
+from typing import Annotated, Literal
 from uuid import uuid4
 
 import pymysql
@@ -26,7 +26,7 @@ from .concurrency import PlanningJobs, ServiceBusy
 from .documents import LocalDocuments, MongoDocuments
 from .intent_client import DeepSeekIntentClient
 from .mysql import MySQLStore
-from .models import DishInput, Login, Meal, PlanRequest, Profile, Record
+from .models import DishInput, Login, Meal, PlanRequest, Profile, Record, ActualRecord, NewUser, UserEnabled, ResetPassword
 from .nutrition import calculate_targets
 from .plan_service import PlanService
 from .storage import MEALS, NUTRIENTS, Invalid, Store
@@ -55,7 +55,9 @@ def dashboard_stats(store, user_id, end, days):
         meals = {}
         for meal in MEALS:
             row = index.get((day, meal), {})
-            meals[meal] = {"entries": row.get("entries", 0), **{n: round(row.get(n, 0), 1) for n in NUTRIENTS}}
+            meals[meal] = {"entries": row.get("entries", 0), **{n: round(row.get(n, 0), 1) for n in NUTRIENTS},
+                           "unknown": row.get("unknown", {n: 0 for n in NUTRIENTS}),
+                           "skipped": row.get("skipped", False)}
         grid.append({
             "date": day, "meals": meals,
             "total": {n: round(sum(meal[n] for meal in meals.values()), 1) for n in NUTRIENTS},
@@ -64,6 +66,7 @@ def dashboard_stats(store, user_id, end, days):
         "days": grid, "recorded_days": len({row["eaten_on"] for row in rows}),
         "records": sum(row["entries"] for row in rows),
         "totals": {key: round(sum(row[key] for row in rows), 1) for key in NUTRIENTS},
+        "unknown": {key: sum(row.get("unknown", {}).get(key, 0) for row in rows) for key in NUTRIENTS},
     }
 
 
@@ -145,7 +148,7 @@ def create_app(data_dir=None, settings=None):
             if isinstance(store, MySQLStore):
                 await run_in_threadpool(store.close)
 
-    app = FastAPI(title="食序 · 饮食规划 API", version="0.3.0", lifespan=lifespan)
+    app = FastAPI(title="食序 · 饮食规划 API", version="0.5.0", lifespan=lifespan)
     bearer = HTTPBearer(auto_error=False)
 
     def session(credentials: HTTPAuthorizationCredentials | None = Depends(bearer)):
@@ -155,12 +158,17 @@ def create_app(data_dir=None, settings=None):
             raise HTTPException(401, "请先登录。", headers={"WWW-Authenticate": "Bearer"})
         return user, token
 
-    def member(active=Depends(session)):
+    def authenticated(active=Depends(session)):
         return active[0]
 
-    def admin(user=Depends(member)):
+    def member(user=Depends(authenticated)):
+        if user["role"] != "member":
+            raise HTTPException(403, "此功能仅普通用户可以使用。")
+        return user
+
+    def admin(user=Depends(authenticated)):
         if user["role"] != "admin":
-            raise HTTPException(403, "只有管理员可以维护菜库。")
+            raise HTTPException(403, "此功能仅管理员可以使用。")
         return user
 
     @app.exception_handler(ServiceBusy)
@@ -226,7 +234,7 @@ def create_app(data_dir=None, settings=None):
         store.logout(active[1])
 
     @app.get("/api/me")
-    def me(user=Depends(member)):
+    def me(user=Depends(authenticated)):
         return user
 
     @app.get("/api/profile")
@@ -243,11 +251,11 @@ def create_app(data_dir=None, settings=None):
         return calculate_targets(store.profile(user["id"]))
 
     @app.get("/api/ingredients")
-    def ingredients(_user=Depends(member)):
+    def ingredients(_user=Depends(authenticated)):
         return store.ingredients()
 
     @app.get("/api/dishes")
-    def dishes(_user=Depends(member), meal: Meal | None = None, q: str = Query("", max_length=48),
+    def dishes(_user=Depends(authenticated), meal: Meal | None = None, q: str = Query("", max_length=48),
                page: PAGE = 1, size: SIZE = 8):
         rows, total = store.dishes(meal, q.strip(), page, size)
         return paginated(rows, total, page, size)
@@ -255,6 +263,31 @@ def create_app(data_dir=None, settings=None):
     @app.post("/api/dishes", status_code=201)
     def add_dish(payload: DishInput, _admin=Depends(admin)):
         return {"id": store.create_dish(payload.model_dump())}
+
+    @app.put("/api/dishes/{dish_id}")
+    def edit_dish(dish_id: ID, payload: DishInput, _admin=Depends(admin)):
+        if not store.update_dish(dish_id, payload.model_dump()):
+            raise HTTPException(404, "菜品不存在。")
+        return {"id": dish_id}
+
+    @app.get("/api/users")
+    def users(_admin=Depends(admin), q: str = Query("", max_length=48), page: PAGE = 1, size: SIZE = 20):
+        rows, total = store.users(q.strip(), page, size)
+        return paginated(rows, total, page, size)
+
+    @app.post("/api/users", status_code=201)
+    def add_user(payload: NewUser, _admin=Depends(admin)):
+        return {"id": store.create_user(payload.model_dump())}
+
+    @app.put("/api/users/{user_id}/enabled", status_code=204)
+    def enable_user(user_id: ID, payload: UserEnabled, _admin=Depends(admin)):
+        if not store.set_user_enabled(user_id, payload.enabled):
+            raise HTTPException(404, "用户不存在。")
+
+    @app.put("/api/users/{user_id}/password", status_code=204)
+    def reset_password(user_id: ID, payload: ResetPassword, _admin=Depends(admin)):
+        if not store.reset_user_password(user_id, payload.password):
+            raise HTTPException(404, "用户不存在。")
 
     @app.put("/api/dishes/{dish_id}/image")
     async def upload_image(dish_id: ID, request: Request, _admin=Depends(admin)):
@@ -287,6 +320,11 @@ def create_app(data_dir=None, settings=None):
             raise HTTPException(404, "方案不存在。")
         return doc
 
+    @app.delete("/api/plans/{plan_id}", status_code=204)
+    def delete_plan(plan_id: str, user=Depends(member)):
+        if not re.fullmatch("[0-9a-f]{32}", plan_id) or not app.state.plan_service.delete(user["id"], plan_id):
+            raise HTTPException(404, "方案不存在。")
+
     @app.get("/api/plans/{plan_id}/trace")
     def trace(plan_id: str, user=Depends(member)):
         if not re.fullmatch("[0-9a-f]{32}", plan_id) or not store.plan(user["id"], plan_id):
@@ -308,9 +346,20 @@ def create_app(data_dir=None, settings=None):
     def log_record(payload: Record, user=Depends(member)):
         return {"id": store.log_meal(user["id"], payload.model_dump())}
 
+    @app.post("/api/records/actual", status_code=201)
+    def create_actual_record(payload: ActualRecord, user=Depends(member)):
+        return store.save_actual_record(user["id"], payload.model_dump())
+
+    @app.put("/api/records/{record_id}")
+    def update_record(record_id: ID, payload: ActualRecord, source: Literal["catalog", "manual"] = "catalog", user=Depends(member)):
+        result = store.save_actual_record(user["id"], payload.model_dump(), source, record_id)
+        if result is None:
+            raise HTTPException(404, "记录不存在。")
+        return result
+
     @app.delete("/api/records/{record_id}", status_code=204)
-    def delete_record(record_id: ID, user=Depends(member)):
-        if not store.delete_record(user["id"], record_id):
+    def delete_record(record_id: ID, source: Literal["catalog", "manual"] = "catalog", user=Depends(member)):
+        if not store.delete_record(user["id"], record_id, source):
             raise HTTPException(404, "记录不存在。")
 
     @app.get("/api/stats")

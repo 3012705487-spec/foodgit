@@ -130,3 +130,37 @@ CREATE TABLE IF NOT EXISTS document_outbox (
     delivered INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_outbox_pending ON document_outbox(delivered, plan_id);
+
+-- Additive v5 migrations: preserve user history and built-in recipe identity.
+CREATE TABLE IF NOT EXISTS disabled_users (
+    user_id INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE
+);
+CREATE TABLE IF NOT EXISTS seed_recipes (
+    seed_name TEXT PRIMARY KEY,
+    dish_id INTEGER NOT NULL UNIQUE REFERENCES dishes(id)
+);
+CREATE TABLE IF NOT EXISTS intake_record_weights (
+    record_id INTEGER PRIMARY KEY REFERENCES intake_records(id) ON DELETE CASCADE,
+    grams REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS document_deletions (
+    plan_id TEXT PRIMARY KEY,
+    user_id INTEGER NOT NULL
+);
+
+-- Actual meals entered without a catalog recipe; additive, no existing row is rewritten.
+CREATE TABLE IF NOT EXISTS manual_intake_records (
+    id INTEGER PRIMARY KEY,
+    user_id INTEGER NOT NULL REFERENCES users(id),
+    record_kind TEXT NOT NULL CHECK (record_kind IN ('custom', 'skipped')),
+    dish_name TEXT NOT NULL,
+    eaten_on TEXT NOT NULL,
+    meal TEXT NOT NULL CHECK (meal IN ('breakfast', 'lunch', 'dinner')),
+    grams REAL,
+    amount_note TEXT,
+    kcal REAL,
+    protein REAL,
+    carbs REAL,
+    fat REAL
+);
+CREATE INDEX IF NOT EXISTS idx_manual_intake_user_date ON manual_intake_records(user_id, eaten_on DESC, id DESC);

@@ -6,8 +6,11 @@ from .storage import NUTRIENTS, Invalid
 
 def review_plan(plan, intent, catalog):
     chosen = plan["meals"]
-    if sorted(meal["meal"] for meal in chosen) != sorted(MEAL_NAMES):
-        raise Invalid("方案复核失败，三餐结果不完整。请重新生成。")
+    skipped = plan.get("skipped_meals", [])
+    expected_skips = [m for m in MEAL_NAMES if intent.get("meals", {}).get(m, {}).get("skip_meal")]
+    if (skipped != expected_skips or sorted(meal["meal"] for meal in chosen)
+            != sorted(set(MEAL_NAMES) - set(expected_skips))):
+        raise Invalid("方案复核失败，餐次结果与明确的不安排要求不一致。请重新生成。")
     recipes = {dish["id"]: dish for dish in catalog}
     chosen_dishes = {meal["meal"]: meal for meal in chosen}
     rows = []
@@ -55,8 +58,13 @@ def review_plan(plan, intent, catalog):
             add(scope, "不吃辣", all(dish["flavor"] != "微辣" for dish, _, _ in selected), required=True)
         for key, required, prefix in (("require", True, "必须包含 "), ("prefer", False, "优先安排 "), ("avoid", False, "尽量少选 ")):
             for group in prefs.get(key, []):
-                has_choice = any(matches_group(group, dish["id"], ids) for dish, ids, _ in selected)
-                add(scope, prefix + group["name"], not has_choice if key == "avoid" else has_choice, required=required)
+                matched = [MEAL_NAMES[dish["meal"]] for dish, ids, _ in selected
+                           if matches_group(group, dish["id"], ids)]
+                label = prefix + group["name"]
+                if scope == "全天" and key in {"require", "prefer"}:
+                    label += "（至少一餐）"
+                add(scope, label, not matched if key == "avoid" else bool(matched), required=required,
+                    actual=("命中：" + "、".join(matched) if matched else "未命中任何适用餐次"))
         for group in prefs.get("semantic_preferences", []):
             relevant = [dish for dish, _, _ in selected if dish["meal"] in group["candidate_meals"]]
             if not relevant:
@@ -112,6 +120,18 @@ def review_plan(plan, intent, catalog):
             add(scope, f"{'少吃一点' if kind == 'smaller' else '多吃一点'}（约 {target:g} kcal）",
                 meets_energy_preference(kind, actual, target), actual=f"{actual:g} kcal")
 
+    for meal in skipped:
+        add(MEAL_NAMES[meal], "本餐不安排", meal not in actual_meals, required=True, actual="未规划菜品")
+        # An explicit numeric max of zero can be validated against no planned
+        # intake; do not claim taste, texture or food preferences were met.
+        prefs = intent["meals"].get(meal, {})
+        for key, bounds in prefs.get("nutrients", {}).items():
+            lo, hi = bounds["min"], bounds["max"]
+            label, unit = LABELS[key]
+            add(MEAL_NAMES[meal], f"{label}限制", (lo is None or lo <= 0) and (hi is None or hi >= 0),
+                required=True, actual=f"未安排（0 {unit} 计划量）")
+        for group in prefs.get("prefer", []):
+            add(MEAL_NAMES[meal], "优先安排 " + group["name"], False, actual="本餐未安排")
     if failed := [f"{row['scope']} {row['rule']}" for row in rows if row["required"] and row["status"] != "met"]:
         raise Invalid("方案未通过硬性条件复核：" + "、".join(failed) + "。请重新生成。")
     return rows

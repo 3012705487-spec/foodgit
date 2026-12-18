@@ -1,12 +1,12 @@
-import { $, escape, loginView, plannerView, planOutput, catalogView, profileView, recordsView, logForm, dishForm, recipeRow } from "./views.js";
+import { $, escape, loginView, plannerView, planOutput, catalogView, profileView, recordsView, logForm, actualRecordForm, dishForm, recipeRow, usersView } from "./views.js";
 
 const main = $("#content");
 const dialog = $("#dialog");
 const state = {
   user: null, token: sessionStorage.getItem("shixu-token"),
-  pages: { catalog: 1, records: 1, plans: 1 },
+  pages: { catalog: 1, records: 1, plans: 1, users: 1 }, userFilter: "",
   filter: { q: "", meal: "" },
-  ingredients: [], catalog: [], plan: null, today: "",
+  ingredients: [], catalog: [], recordItems: [], plan: null, today: "",
   draft: { message: "", vegetarian: false, exclude: [] },
 };
 let revision = 0;
@@ -43,13 +43,14 @@ async function api(path, {method = "GET", data} = {}) {
 
 function route() {
   const page = location.hash.slice(1);
-  return ["planner", "catalog", "records", "profile"].includes(page) ? page : "planner";
+  const allowed = state.user?.role === "admin" ? ["catalog", "users"] : ["planner", "catalog", "records", "profile"];
+  return allowed.includes(page) ? page : allowed[0];
 }
 
 function clearSession() {
   sessionStorage.removeItem("shixu-token");
-  Object.assign(state, { user: null, token: null, profile: null, targets: null, ingredients: [], catalog: [], plan: null,
-    pages: { catalog: 1, records: 1, plans: 1 }, filter: { q: "", meal: "" },
+  Object.assign(state, { user: null, token: null, profile: null, targets: null, ingredients: [], catalog: [], recordItems: [], plan: null,
+    pages: { catalog: 1, records: 1, plans: 1, users: 1 }, userFilter: "", filter: { q: "", meal: "" },
     draft: { message: "", vegetarian: false, exclude: [] },
   });
   if (dialog.open) dialog.close();
@@ -64,11 +65,15 @@ function showLogin() {
 
 function renderTop(page) {
   $("#navigation").hidden = false;
+  const admin = state.user.role === "admin";
+  const links = admin ? {catalog: "菜品管理", users: "用户管理"} : {planner: "饮食规划", catalog: "菜品库", records: "饮食记录", profile: "个人画像"};
+  $("#navigation").innerHTML = Object.entries(links).map(([id, label]) => `<a href="#${id}">${label}</a>`).join("");
   [...$("#navigation").querySelectorAll("a")].forEach((a) => {
     if (a.hash === "#" + page) a.setAttribute("aria-current", "page");
     else a.removeAttribute("aria-current");
   });
-  $("#account").innerHTML = `<span class="avatar" title="${escape(state.profile.display_name)}">${escape(state.profile.display_name[0])}</span>
+  const displayName = state.profile?.display_name || state.user.username;
+  $("#account").innerHTML = `<span class="avatar" title="${escape(displayName)}">${escape(displayName[0])}</span>
     ${state.user.role === "admin" ? '<span class="badge">管理员</span>' : ""}
     <button class="button plain" data-action="logout">退出</button>`;
 }
@@ -78,7 +83,7 @@ async function loadProfile() {
 }
 
 async function initUser() {
-  const [, ingredients, health] = await Promise.all([loadProfile(), api("/ingredients"), api("/health")]);
+  const [, ingredients, health] = await Promise.all([state.user.role === "member" ? loadProfile() : Promise.resolve(), api("/ingredients"), api("/health")]);
   state.ingredients = ingredients;
   state.today = health.date;
 }
@@ -115,13 +120,20 @@ async function render() {
       state.catalog = data.items;
       html = catalogView(state, data);
     }
+    if (page === "users") {
+      const data = await api("/users?" + new URLSearchParams({page: state.pages.users, q: state.userFilter}));
+      if (current !== revision) return;
+      html = usersView(state, data);
+    }
     if (page === "records") {
       const [records, stats, plans] = await Promise.all([
         api("/records?page=" + state.pages.records), api("/stats"), api("/plans?page=" + state.pages.plans),
       ]);
       if (current !== revision) return;
       if (records.page > 1 && !records.items.length) { state.pages.records--; return render(); }
+      if (plans.page > 1 && !plans.items.length) { state.pages.plans--; return render(); }
       state.today = stats.days.at(-1).date;
+      state.recordItems = records.items;
       html = recordsView(records, stats, plans);
     }
     if (current === revision) main.innerHTML = html;
@@ -137,9 +149,40 @@ function openDialog(title, html) {
   dialog.showModal();
 }
 
-function recordMeal(dish) {
-  if (dish) openDialog("记下一餐", logForm(dish, state.today));
+function recordMeal(dish, planId = "") {
+  if (dish) openDialog("记下一餐", logForm(dish, state.today, planId));
 }
+
+function updateActualFields(form) {
+  const kind = form.elements.kind.value;
+  for (const group of form.querySelectorAll("[data-record-kind]")) {
+    const active = group.dataset.recordKind === kind;
+    group.hidden = !active;
+    for (const field of group.querySelectorAll("input,select,textarea")) field.disabled = !active;
+  }
+}
+async function openActualRecord(record = null, meal = "breakfast", kind = "custom") {
+  const current = revision, token = state.token;
+  const catalog = [];
+  let page = 1, result;
+  do {
+    result = await api("/dishes?size=100&page=" + page++);
+    catalog.push(...result.items);
+  } while (catalog.length < result.total && result.items.length);
+  if (revision !== current || state.token !== token) return;
+  openDialog(record ? "修改就餐记录" : "自定义记餐", actualRecordForm(catalog, state.today, record, meal, kind));
+  updateActualFields($("#actual-record", dialog));
+}
+
+document.addEventListener("change", (e) => {
+  const form = e.target.form;
+  if (form?.id !== "actual-record") return;
+  if (e.target.name === "kind") updateActualFields(form);
+  if (e.target.name === "dish_id") {
+    const option = e.target.selectedOptions[0];
+    form.elements.catalog_grams.value = option?.dataset.grams || "";
+  }
+});
 
 function draft(form) {
   const data = new FormData(form);
@@ -173,7 +216,9 @@ document.addEventListener("submit", async (e) => {
         break;
       case "plan": {
         draft(form);
+        const token = state.token;
         const result = await api("/plans", {method: "POST", data: state.draft});
+        if (state.token !== token) break;
         state.plan = result;
         if ($("#plan-output")) $("#plan-output").innerHTML = planOutput(result);
         notice("方案已生成，并保存到规划历史");
@@ -200,22 +245,48 @@ document.addEventListener("submit", async (e) => {
           ? Number(form.dataset.plannedPortions) : grams / Number(form.dataset.standardGrams);
         await api("/records", {method: "POST", data: {
           eaten_on: data.eaten_on, meal: data.meal, dish_id: Number(form.dataset.id), portions,
+          ...(form.dataset.planId ? {plan_id: form.dataset.planId, plan_meal: form.dataset.planMeal} : {}),
         }});
         dialog.close();
         notice("就餐记录已保存");
         break;
       }
-      case "add-dish": {
+      case "actual-record": {
+        const numberOrNull = value => value === "" || value == null ? null : Number(value);
+        const payload = {kind: data.kind, eaten_on: data.eaten_on, meal: data.meal};
+        if (payload.kind === "catalog") {
+          payload.dish_id = Number(data.dish_id);
+          payload.grams = Number(data.catalog_grams);
+        } else if (payload.kind === "custom") {
+          payload.name = data.name;
+          payload.amount_note = data.amount_note || null;
+          payload.grams = numberOrNull(data.custom_grams);
+          for (const key of ["kcal", "protein", "carbs", "fat"]) payload[key] = numberOrNull(data[key]);
+        }
+        const editing = Boolean(form.dataset.id);
+        await api(editing ? "/records/" + form.dataset.id + "?source=" + encodeURIComponent(form.dataset.source) : "/records/actual",
+          {method: editing ? "PUT" : "POST", data: payload});
+        dialog.close();
+        if (route() === "records") {
+          if (!editing) state.pages.records = 1;
+          await render();
+        }
+        notice(editing ? "就餐记录已修改" : "就餐记录已保存");
+        break;
+      }
+      case "add-dish":
+      case "edit-dish": {
         const ingredients = formData.getAll("ingredient").map((id, i) =>
           ({id: Number(id), grams: Number(formData.getAll("grams")[i])}));
-        await api("/dishes", {method: "POST", data: {
+        const editing = form.id === "edit-dish";
+        await api(editing ? "/dishes/" + form.dataset.id : "/dishes", {method: editing ? "PUT" : "POST", data: {
           name: data.name, flavor: data.flavor, meal: data.meal, description: data.description, ingredients,
         }});
         dialog.close();
         state.filter = {q: data.name, meal: ""};
         state.pages.catalog = 1;
         await render();
-        notice("菜品已加入菜库");
+        notice(editing ? "菜品已更新" : "菜品已加入菜库");
         break;
       }
       case "upload": {
@@ -227,8 +298,26 @@ document.addEventListener("submit", async (e) => {
         notice("菜品图片已更新");
         break;
       }
+      case "user-filter":
+        state.userFilter = data.q; state.pages.users = 1;
+        await render();
+        break;
+      case "create-user":
+        await api("/users", {method: "POST", data});
+        dialog.close(); state.userFilter = data.username; state.pages.users = 1;
+        await render(); notice("用户已创建"); break;
+      case "reset-password":
+        await api("/users/" + form.dataset.id + "/password", {method: "PUT", data});
+        dialog.close(); await render(); notice("密码已重置，原登录会话已失效"); break;
+      case "set-enabled":
+        await api("/users/" + form.dataset.id + "/enabled", {method: "PUT", data: {enabled: form.dataset.enabled === "true"}});
+        dialog.close(); await render(); notice("用户状态已更新"); break;
+      case "delete-plan":
+        await api("/plans/" + form.dataset.id, {method: "DELETE"});
+        if (state.plan?.id === form.dataset.id) state.plan = null;
+        dialog.close(); await render(); notice("规划已删除"); break;
       case "delete":
-        await api("/records/" + form.dataset.id, {method: "DELETE"});
+        await api("/records/" + form.dataset.id + "?source=" + encodeURIComponent(form.dataset.source || "catalog"), {method: "DELETE"});
         dialog.close();
         await render();
         notice("就餐记录已删除");
@@ -248,14 +337,6 @@ document.addEventListener("click", async (e) => {
   const {action, id, value, page, scope, meal} = button.dataset;
   try {
     switch (action) {
-      case "demo": {
-        button.disabled = true;
-        const submit = $("#login [type=submit]");
-        submit.disabled = true;
-        try { await login("demo", "food-demo"); }
-        finally { button.disabled = false; submit.disabled = false; }
-        break;
-      }
       case "logout":
         await api("/auth/logout", {method: "POST"});
         clearSession();
@@ -279,14 +360,39 @@ document.addEventListener("click", async (e) => {
         dialog.close();
         break;
       case "log-plan":
-        recordMeal(state.plan.meals.find(d => d.meal === meal));
+        recordMeal(state.plan.meals.find(d => d.meal === meal), state.plan.id);
         break;
       case "log-dish":
         recordMeal(state.catalog.find(d => d.id === Number(id)));
         break;
+      case "custom-record":
+        await openActualRecord();
+        break;
+      case "log-skipped":
+        await openActualRecord(null, meal, "skipped");
+        break;
+      case "edit-record": {
+        const record = state.recordItems.find(r => String(r.id) === id &&
+          (r.record_source || "catalog") === (button.dataset.source || "catalog"));
+        if (!record) throw new Error("记录已更新，请刷新后重试。");
+        await openActualRecord(record);
+        break;
+      }
       case "delete-record":
-        openDialog("删除就餐记录", `<form id="delete" data-id="${id}"><p>删除「${escape(value)}」的这条记录？</p>
+        openDialog("删除就餐记录", `<form id="delete" data-id="${id}" data-source="${escape(button.dataset.source || "catalog")}"><p>删除「${escape(value)}」的这条记录？</p>
           <p class="error" role="alert"></p><button class="button danger" type="submit">删除记录</button></form>`);
+        break;
+      case "delete-plan":
+        openDialog("删除规划", `<form id="delete-plan" data-id="${id}"><p>删除「${escape(value)}」这份规划？已保存的实际就餐记录不会删除。</p><p class="error" role="alert"></p><button class="button danger" type="submit">确认删除</button></form>`);
+        break;
+      case "create-user":
+        openDialog("新增普通用户", `<form id="create-user"><label class="field">账号<input name="username" maxlength="40" required></label><label class="field">称呼<input name="display_name" maxlength="48" required></label><label class="field">初始密码<input name="password" type="password" minlength="8" maxlength="128" autocomplete="new-password" required></label><p class="error" role="alert"></p><button type="submit" class="button primary">创建用户</button></form>`);
+        break;
+      case "reset-password":
+        openDialog("重置密码", `<form id="reset-password" data-id="${id}"><p>用户：${escape(value)}。重置后原登录会话将失效。</p><label class="field">新密码<input name="password" type="password" minlength="8" maxlength="128" autocomplete="new-password" required></label><p class="error" role="alert"></p><button type="submit" class="button primary">重置密码</button></form>`);
+        break;
+      case "set-enabled":
+        openDialog("修改账号状态", `<form id="set-enabled" data-id="${id}" data-enabled="${button.dataset.enabled}"><p>确认${button.dataset.enabled === "true" ? "启用" : "停用"}账号「${escape(value)}」？停用不会删除历史记录。</p><p class="error" role="alert"></p><button type="submit" class="button primary">确认</button></form>`);
         break;
       case "open-plan":
         state.plan = await api("/plans/" + id);
@@ -295,6 +401,11 @@ document.addEventListener("click", async (e) => {
       case "create-dish":
         openDialog("添加菜品", dishForm(state.ingredients));
         break;
+      case "edit-dish": {
+        const dish = state.catalog.find(d => d.id === Number(id));
+        if (dish) openDialog("编辑菜品", dishForm(state.ingredients, dish));
+        break;
+      }
       case "add-ingredient":
         if ($("#recipe-rows").children.length < 25) $("#recipe-rows").insertAdjacentHTML("beforeend", recipeRow(state.ingredients));
         break;

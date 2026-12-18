@@ -55,9 +55,19 @@ class Store:
         with self.connection() as db:
             db.execute("PRAGMA journal_mode = WAL")
             db.executescript(Path(__file__).with_name("schema.sql").read_text(encoding="utf-8"))
+            db.execute("BEGIN IMMEDIATE")
+            self.upgrade(db)
             if seed:
-                db.execute("BEGIN IMMEDIATE")
                 self.seed(db)
+
+    def upgrade(self, db):
+        # Existing records predate recipe editing. Snapshot their best available
+        # weight once, before any admin edits; the saved nutrient values stay intact.
+        db.execute("""INSERT INTO intake_record_weights(record_id, grams)
+                      SELECT r.id, n.grams * r.portions FROM intake_records r
+                      JOIN dish_nutrition n ON n.dish_id=r.dish_id
+                      LEFT JOIN intake_record_weights w ON w.record_id=r.id
+                      WHERE w.record_id IS NULL""")
 
     def seed(self, db):
         ingredient_ids = {row["name"]: row["id"] for row in db.execute("SELECT id, name FROM ingredients")}
@@ -73,9 +83,15 @@ class Store:
             (name, meal, flavor, description, {INGREDIENTS[key - 1][0]: grams for key, grams in recipe.items()})
             for name, meal, flavor, description, recipe in DISHES
         ]
-        existing_dishes = {row["name"] for row in db.execute("SELECT name FROM dishes")}
+        existing_dishes = {row["name"]: row["id"] for row in db.execute("SELECT id, name FROM dishes")}
+        seeded = {row["seed_name"] for row in db.execute("SELECT seed_name FROM seed_recipes")}
+        mapped = {row["dish_id"] for row in db.execute("SELECT dish_id FROM seed_recipes")}
         for name, meal, flavor, description, recipe in old_recipes + ADDITIONAL_DISHES + CATALOG_DISHES:
+            if name in seeded:
+                continue
             if name in existing_dishes:
+                if existing_dishes[name] not in mapped:
+                    db.execute("INSERT INTO seed_recipes VALUES (?, ?)", (name, existing_dishes[name]))
                 continue
             dish_id = db.execute(
                 "INSERT INTO dishes(name, meal, flavor, description) VALUES (?, ?, ?, ?)",
@@ -84,6 +100,7 @@ class Store:
             db.executemany("INSERT INTO dish_ingredients VALUES (?, ?, ?)", [
                 (dish_id, ingredient_ids[ingredient], grams) for ingredient, grams in recipe.items()
             ])
+            db.execute("INSERT INTO seed_recipes VALUES (?, ?)", (name, dish_id))
 
         if db.execute("SELECT 1 FROM users LIMIT 1").fetchone():
             return
@@ -97,7 +114,8 @@ class Store:
 
     def login(self, username, password):
         with self.connection() as db:
-            row = db.execute("SELECT * FROM users WHERE username = ?", (username,)).fetchone()
+            row = db.execute("""SELECT u.* FROM users u LEFT JOIN disabled_users d ON d.user_id=u.id
+                               WHERE u.username=? AND d.user_id IS NULL""", (username,)).fetchone()
             if not row or not secrets.compare_digest(row["password_hash"], password_hash(
                 password, row["password_hash"].split(":")[0]
             )):
@@ -112,13 +130,67 @@ class Store:
         with self.connection() as db:
             row = db.execute(
                 """SELECT users.id, username, role FROM sessions JOIN users ON users.id = sessions.user_id
-                   WHERE token_hash = ? AND expires > ?""", (token_hash(token), int(time.time())),
+                   LEFT JOIN disabled_users d ON d.user_id=users.id
+                   WHERE token_hash = ? AND expires > ? AND d.user_id IS NULL""", (token_hash(token), int(time.time())),
             ).fetchone()
             return dict(row) if row else None
 
     def logout(self, token):
         with self.connection() as db:
             db.execute("DELETE FROM sessions WHERE token_hash = ?", (token_hash(token),))
+
+    def users(self, query="", page=1, size=20):
+        with self.connection() as db:
+            filters = "WHERE instr(u.username, ?) > 0 OR instr(p.display_name, ?) > 0"
+            args = (query, query)
+            base = "FROM users u LEFT JOIN profiles p ON p.user_id=u.id LEFT JOIN disabled_users d ON d.user_id=u.id"
+            count = db.execute(f"SELECT COUNT(*) AS total {base} {filters}", args).fetchone()["total"]
+            rows = db.execute(f"""SELECT u.id, u.username, u.role, p.display_name,
+                                 CASE WHEN d.user_id IS NULL THEN 1 ELSE 0 END AS enabled
+                                 {base} {filters} ORDER BY u.id LIMIT ? OFFSET ?""",
+                              (*args, size, (page-1)*size))
+            return [dict(row, enabled=bool(row["enabled"])) for row in rows], count
+
+    def create_user(self, user):
+        # Ordinary members only; never expose password hashes or promote roles via this endpoint.
+        hashed = password_hash(user["password"])
+        try:
+            with self.connection() as db:
+                user_id = db.execute("INSERT INTO users(username,password_hash,role) VALUES (?,?,'member')",
+                                     (user["username"], hashed)).lastrowid
+                db.execute("INSERT INTO profiles VALUES (?, ?, 26, 'female', 165, 61, 'light', 'maintain', '清淡')",
+                           (user_id, user["display_name"]))
+                return user_id
+        except self.integrity_error as exc:
+            raise Invalid("账号已存在。") from exc
+
+    def set_user_enabled(self, user_id, enabled):
+        with self.connection() as db:
+            row = db.execute("SELECT role FROM users WHERE id=?", (user_id,)).fetchone()
+            if not row:
+                return False
+            if row["role"] != "member":
+                raise Invalid("管理员账号不允许在普通用户管理中停用。")
+            # A no-op UPDATE locks the user row in MySQL and starts a write
+            # transaction in SQLite before status/session modifications.
+            db.execute("UPDATE users SET role=role WHERE id=?", (user_id,))
+            db.execute("DELETE FROM disabled_users WHERE user_id=?", (user_id,))
+            if not enabled:
+                db.execute("INSERT INTO disabled_users VALUES (?)", (user_id,))
+                db.execute("DELETE FROM sessions WHERE user_id=?", (user_id,))
+            return True
+
+    def reset_user_password(self, user_id, password):
+        hashed = password_hash(password)
+        with self.connection() as db:
+            row = db.execute("SELECT role FROM users WHERE id=?", (user_id,)).fetchone()
+            if not row:
+                return False
+            if row["role"] != "member":
+                raise Invalid("不能在普通用户管理中重置管理员密码。")
+            db.execute("UPDATE users SET password_hash=? WHERE id=?", (hashed, user_id))
+            db.execute("DELETE FROM sessions WHERE user_id=?", (user_id,))
+            return True
 
     def profile(self, user_id):
         with self.connection() as db:
@@ -180,13 +252,16 @@ class Store:
                 item["image_url"] = f"/images/{key}" if key else None
             return list(items.values()), count
 
-    def create_dish(self, dish):
+    def validate_recipe(self, dish):
         ids = [i["id"] for i in dish["ingredients"]]
         self.validate_ingredients(ids)
         if len(set(ids)) != len(ids):
             raise Invalid("同一道菜不能重复选择食材，请合并用量。")
         if sum(i["grams"] for i in dish["ingredients"]) > 1500:
             raise Invalid("一道菜的单份总重量不能超过 1500 克。")
+
+    def create_dish(self, dish):
+        self.validate_recipe(dish)
         try:
             with self.connection() as db:
                 dish_id = db.execute(
@@ -200,41 +275,194 @@ class Store:
         except self.integrity_error as exc:
             raise Invalid("菜品名称已存在。") from exc
 
+    def update_dish(self, dish_id, dish):
+        self.validate_recipe(dish)
+        try:
+            with self.connection() as db:
+                if not db.execute("SELECT id FROM dishes WHERE id=?", (dish_id,)).fetchone():
+                    return False
+                db.execute("""UPDATE dishes SET name=?, meal=?, flavor=?, description=? WHERE id=?""",
+                    (dish["name"], dish["meal"], dish["flavor"], dish["description"], dish_id))
+                db.execute("DELETE FROM dish_ingredients WHERE dish_id=?", (dish_id,))
+                db.executemany("INSERT INTO dish_ingredients VALUES (?, ?, ?)", [
+                    (dish_id, i["id"], i["grams"]) for i in dish["ingredients"]
+                ])
+                return True
+        except self.integrity_error as exc:
+            raise Invalid("菜品名称已存在。") from exc
+
     def set_image(self, dish_id, key):
         with self.connection() as db:
             return bool(db.execute("UPDATE dishes SET image_key=? WHERE id=?", (key, dish_id)).rowcount)
 
+    @staticmethod
+    def _record_table(source):
+        if source not in {"catalog", "manual"}:
+            raise Invalid("无效的就餐记录来源。")
+        return "intake_records" if source == "catalog" else "manual_intake_records"
+
+    def _lock_record_owner(self, db, user_id):
+        # Serialize changes for one user so a "whole meal not eaten" marker
+        # cannot race with a food entry. Also starts SQLite's write transaction.
+        db.execute("UPDATE users SET username=username WHERE id=?", (user_id,))
+
+    def _meal_state(self, db, user_id, eaten_on, meal, *, skipped=False, ignore=None):
+        catalog_id = ignore[1] if ignore and ignore[0] == "catalog" else 0
+        manual_id = ignore[1] if ignore and ignore[0] == "manual" else 0
+        if skipped:
+            other_food = db.execute(
+                "SELECT id FROM intake_records WHERE user_id=? AND eaten_on=? AND meal=? AND id<>? LIMIT 1",
+                (user_id, eaten_on, meal, catalog_id)).fetchone()
+            other_manual = db.execute(
+                "SELECT id FROM manual_intake_records WHERE user_id=? AND eaten_on=? AND meal=? AND id<>? LIMIT 1",
+                (user_id, eaten_on, meal, manual_id)).fetchone()
+            if other_food or other_manual:
+                raise Invalid("该日该餐还有其他实际记录。请先修改或删除其他记录，再标记整餐未进食。")
+        elif db.execute(
+            """SELECT id FROM manual_intake_records WHERE user_id=? AND eaten_on=? AND meal=?
+               AND record_kind='skipped' AND id<>? LIMIT 1""",
+            (user_id, eaten_on, meal, manual_id)).fetchone():
+            raise Invalid("该日该餐已标记未进食，请先修改或删除该标记，再记录食物。")
+
     def records(self, user_id, page, size):
         with self.connection() as db:
-            count = db.execute("SELECT count(*) AS total FROM intake_records WHERE user_id=?", (user_id,)).fetchone()["total"]
+            count = sum(db.execute(f"SELECT count(*) AS total FROM {table} WHERE user_id=?", (user_id,)).fetchone()["total"]
+                        for table in ("intake_records", "manual_intake_records"))
             rows = db.execute(
-                """SELECT r.id, r.dish_id, r.dish_name, r.eaten_on, r.meal, r.portions,
-                          n.grams * r.portions AS grams, r.kcal, r.protein, r.carbs, r.fat
+                """SELECT * FROM (
+                   SELECT r.id, r.dish_id, r.dish_name, r.eaten_on, r.meal, r.portions,
+                          COALESCE(w.grams, n.grams * r.portions) AS grams, r.kcal, r.protein, r.carbs, r.fat,
+                          'catalog' AS record_source, 'catalog' AS record_kind, NULL AS amount_note
                    FROM intake_records r JOIN dish_nutrition n ON n.dish_id=r.dish_id
-                   WHERE r.user_id=? ORDER BY r.eaten_on DESC, r.id DESC LIMIT ? OFFSET ?""",
-                (user_id, size, (page - 1) * size),
+                   LEFT JOIN intake_record_weights w ON w.record_id=r.id
+                   WHERE r.user_id=?
+                   UNION ALL
+                   SELECT id, NULL, dish_name, eaten_on, meal, NULL, grams, kcal, protein, carbs, fat,
+                          'manual', record_kind, amount_note
+                   FROM manual_intake_records WHERE user_id=?
+                   ) AS actual_records ORDER BY eaten_on DESC, id DESC, record_source LIMIT ? OFFSET ?""",
+                (user_id, user_id, size, (page - 1) * size),
             )
             return [dict(r) for r in rows], count
+
+    def _insert_catalog_record(self, db, user_id, dish_id, name, eaten_on, meal, portions, grams, values, record_id=None):
+        if record_id is None:
+            cursor = db.execute("""INSERT INTO intake_records(user_id,dish_id,dish_name,eaten_on,meal,portions,kcal,protein,carbs,fat)
+                                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (user_id, dish_id, name, eaten_on, meal, portions, *values))
+            record_id = cursor.lastrowid
+        else:
+            db.execute("""INSERT INTO intake_records(id,user_id,dish_id,dish_name,eaten_on,meal,portions,kcal,protein,carbs,fat)
+                          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                       (record_id, user_id, dish_id, name, eaten_on, meal, portions, *values))
+        db.execute("INSERT INTO intake_record_weights VALUES (?, ?)", (record_id, grams))
+        return record_id
 
     def log_meal(self, user_id, record):
         if record["eaten_on"] > date.today():
             raise Invalid("不能记录未来的就餐日期。")
+        eaten_on = record["eaten_on"].isoformat()
         with self.connection() as db:
-            cursor = db.execute(
-                """INSERT INTO intake_records(user_id, dish_id, dish_name, eaten_on, meal, portions, kcal, protein, carbs, fat)
-                   SELECT ?, d.id, d.name, ?, ?, ?, n.kcal*?,
-                          n.protein*?, n.carbs*?, n.fat*?
-                   FROM dishes d JOIN dish_nutrition n ON n.dish_id = d.id WHERE d.id = ?""",
-                (user_id, record["eaten_on"].isoformat(), record["meal"],
-                 *([record["portions"]] * 5), record["dish_id"]),
-            )
-            if not cursor.rowcount:
-                raise Invalid("菜品不存在。")
-            return cursor.lastrowid
+            self._lock_record_owner(db, user_id)
+            self._meal_state(db, user_id, eaten_on, record["meal"])
+            if record.get("plan_id"):
+                row = db.execute("SELECT snapshot FROM plans WHERE id=? AND user_id=?",
+                                 (record["plan_id"], user_id)).fetchone()
+                if not row:
+                    raise Invalid("规划方案不存在或已删除。")
+                plan = json.loads(row["snapshot"])
+                dish = next((m for m in plan["meals"] if m["meal"] == record.get("plan_meal")
+                             and m["dish_id"] == record["dish_id"]), None)
+                if dish is None:
+                    raise Invalid("规划菜品与原方案不一致。")
+                scale = record["portions"] / dish["portions"]
+                values = [dish["nutrients"][n] * scale for n in NUTRIENTS]
+                grams = dish["grams"] * scale
+                name = dish["name"]
+            else:
+                dish = db.execute("""SELECT d.name, n.* FROM dishes d JOIN dish_nutrition n ON d.id=n.dish_id
+                                     WHERE d.id=?""", (record["dish_id"],)).fetchone()
+                if not dish:
+                    raise Invalid("菜品不存在。")
+                values = [dish[n] * record["portions"] for n in NUTRIENTS]
+                grams = dish["grams"] * record["portions"]
+                name = dish["name"]
+            return self._insert_catalog_record(db, user_id, record["dish_id"], name, eaten_on,
+                                               record["meal"], record["portions"], grams, values)
 
-    def delete_record(self, user_id, record_id):
+    def save_actual_record(self, user_id, record, old_source=None, old_id=None):
+        """Create/edit actual intake; moving sources is one atomic transaction."""
+        if record["eaten_on"] > date.today():
+            raise Invalid("不能记录未来的就餐日期。")
+        eaten_on, meal, kind = record["eaten_on"].isoformat(), record["meal"], record["kind"]
+        source = "catalog" if kind == "catalog" else "manual"
         with self.connection() as db:
-            return bool(db.execute("DELETE FROM intake_records WHERE user_id=? AND id=?", (user_id, record_id)).rowcount)
+            self._lock_record_owner(db, user_id)
+            previous = None
+            if old_id is not None:
+                table = self._record_table(old_source)
+                if old_source == "catalog":
+                    previous = db.execute(
+                        """SELECT r.*, COALESCE(w.grams, n.grams*r.portions) AS grams
+                           FROM intake_records r LEFT JOIN intake_record_weights w ON w.record_id=r.id
+                           JOIN dish_nutrition n ON n.dish_id=r.dish_id WHERE r.id=? AND r.user_id=?""",
+                        (old_id, user_id)).fetchone()
+                else:
+                    previous = db.execute("SELECT * FROM manual_intake_records WHERE id=? AND user_id=?",
+                                          (old_id, user_id)).fetchone()
+                if previous is None:
+                    return None
+            self._meal_state(db, user_id, eaten_on, meal, skipped=kind == "skipped",
+                             ignore=(old_source, old_id) if previous is not None else None)
+            if kind == "catalog":
+                grams = record["grams"]
+                # When only quantity changes, use the stored nutritional snapshot,
+                # not a recipe that an administrator may have modified since.
+                if previous is not None and old_source == "catalog" and previous["dish_id"] == record["dish_id"]:
+                    ratio = grams / previous["grams"]
+                    portions = previous["portions"] * ratio
+                    values = [previous[n] * ratio for n in NUTRIENTS]
+                    name = previous["dish_name"]
+                else:
+                    dish = db.execute("""SELECT d.name, n.* FROM dishes d JOIN dish_nutrition n ON d.id=n.dish_id
+                                         WHERE d.id=?""", (record["dish_id"],)).fetchone()
+                    if not dish:
+                        raise Invalid("菜品不存在。")
+                    portions = grams / dish["grams"]
+                    values = [dish[n] * portions for n in NUTRIENTS]
+                    name = dish["name"]
+            else:
+                grams = 0 if kind == "skipped" else record["grams"]
+                name = "未进食" if kind == "skipped" else record["name"]
+                values = [0 if kind == "skipped" else record[n] for n in NUTRIENTS]
+            # Replace catalog entries through existing delete+insert triggers so
+            # daily aggregates are corrected even when the date/meal changes.
+            # Same-source corrections preserve the ID; cross-source corrections
+            # use a fresh ID and the owning source returned to the caller.
+            reuse = old_id if previous is not None and old_source == source else None
+            if previous is not None:
+                db.execute(f"DELETE FROM {self._record_table(old_source)} WHERE id=? AND user_id=?", (old_id, user_id))
+            if kind == "catalog":
+                record_id = self._insert_catalog_record(db, user_id, record["dish_id"], name, eaten_on,
+                                                       meal, portions, grams, values, reuse)
+            else:
+                fields = (user_id, kind, name, eaten_on, meal, grams, record["amount_note"], *values)
+                if reuse is None:
+                    record_id = db.execute(
+                        """INSERT INTO manual_intake_records(user_id,record_kind,dish_name,eaten_on,meal,grams,amount_note,kcal,protein,carbs,fat)
+                           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""", fields).lastrowid
+                else:
+                    db.execute(
+                        """INSERT INTO manual_intake_records(id,user_id,record_kind,dish_name,eaten_on,meal,grams,amount_note,kcal,protein,carbs,fat)
+                           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""", (reuse, *fields))
+                    record_id = reuse
+            return {"id": record_id, "record_source": source, "record_kind": kind}
+
+    def delete_record(self, user_id, record_id, source="catalog"):
+        table = self._record_table(source)
+        with self.connection() as db:
+            self._lock_record_owner(db, user_id)
+            return bool(db.execute(f"DELETE FROM {table} WHERE user_id=? AND id=?", (user_id, record_id)).rowcount)
 
     def recent_dishes(self, user_id, start, end):
         with self.connection() as db:
@@ -245,12 +473,29 @@ class Store:
 
     def daily_meals(self, user_id, start, end):
         with self.connection() as db:
+            # One read snapshot across both record types. The catalog side is
+            # maintained by existing triggers; manual rows are grouped here.
             rows = db.execute(
-                """SELECT eaten_on, meal, entries, kcal, protein, carbs, fat FROM intake_daily_meals
-                   WHERE user_id=? AND eaten_on BETWEEN ? AND ? ORDER BY eaten_on""",
-                (user_id, start, end),
+                """SELECT eaten_on, meal, entries, kcal, protein, carbs, fat, 'catalog' AS record_kind
+                   FROM intake_daily_meals WHERE user_id=? AND eaten_on BETWEEN ? AND ?
+                   UNION ALL
+                   SELECT eaten_on, meal, 1, kcal, protein, carbs, fat, record_kind
+                   FROM manual_intake_records WHERE user_id=? AND eaten_on BETWEEN ? AND ?""",
+                (user_id, start, end, user_id, start, end),
             )
-            return [dict(row) for row in rows]
+            index = {}
+            for item in rows:
+                key = (item["eaten_on"], item["meal"])
+                row = index.setdefault(key, {"eaten_on": key[0], "meal": key[1], "entries": 0,
+                    **{n: 0 for n in NUTRIENTS}, "unknown": {n: 0 for n in NUTRIENTS}, "skipped": False})
+                row["entries"] += item["entries"]
+                row["skipped"] = row["skipped"] or item["record_kind"] == "skipped"
+                for n in NUTRIENTS:
+                    if item[n] is None:
+                        row["unknown"][n] += 1
+                    else:
+                        row[n] += item[n]
+            return list(index.values())
 
     def save_plan(self, doc):
         with self.connection() as db:
@@ -294,6 +539,22 @@ class Store:
                 for row in rows
             ], total
 
+    def delete_plan(self, user_id, plan_id):
+        with self.connection() as db:
+            changed = db.execute("DELETE FROM plans WHERE id=? AND user_id=?", (plan_id, user_id))
+            if not changed.rowcount:
+                return False
+            db.execute("INSERT INTO document_deletions VALUES (?, ?)", (plan_id, user_id))
+            return True
+
+    def pending_deletions(self, limit=20):
+        with self.connection() as db:
+            return [dict(r) for r in db.execute("SELECT * FROM document_deletions ORDER BY plan_id LIMIT ?", (limit,))]
+
+    def mark_deleted(self, plan_id):
+        with self.connection() as db:
+            db.execute("DELETE FROM document_deletions WHERE plan_id=?", (plan_id,))
+
     def pending_documents(self, limit=20):
         with self.connection() as db:
             rows = db.execute("SELECT payload FROM document_outbox WHERE delivered=0 ORDER BY plan_id LIMIT ?",
@@ -306,7 +567,8 @@ class Store:
 
     def pending_count(self):
         with self.connection() as db:
-            return db.execute("SELECT COUNT(*) AS total FROM document_outbox WHERE delivered=0").fetchone()["total"]
+            return (db.execute("SELECT COUNT(*) AS total FROM document_outbox WHERE delivered=0").fetchone()["total"]
+                    + db.execute("SELECT COUNT(*) AS total FROM document_deletions").fetchone()["total"])
 
     def ping(self):
         with self.connection() as db:

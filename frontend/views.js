@@ -18,14 +18,13 @@ export const hero = (signedIn = true) => `<section class="hero"><div class="hero
     <div class="eyebrow">${signedIn ? "MEAL PLANNING" : "SHIXU · MEAL PLANNER"}</div>
     <h1>${signedIn ? "安排适合你的一日三餐" : "给下一餐一个好计划"}</h1>
     <p>结合你的营养目标、忌口和近期餐桌记录，给出一份能看懂、能记录的饮食方案。</p>
-    ${signedIn ? "" : '<div class="actions"><button class="button primary" data-action="demo">进入演示 ↗</button></div>'}
   </div><img src="/plate.svg" alt=""></section>`;
 
 export function loginView() {
   return `${hero(false)}<section class="card login-area">
-    <h2>登录工作台</h2><p class="caption">演示账号 demo · 管理员 admin · 通用密码 food-demo</p>
+    <h2>登录工作台</h2>
     <form id="login"><div class="form-grid">
-      <label class="field">账号<input name="username" value="demo" autocomplete="username" maxlength="40" required></label>
+      <label class="field">账号<input name="username" placeholder="请输入账号" autocomplete="username" maxlength="40" required></label>
       <label class="field">密码<input name="password" type="password" autocomplete="current-password" maxlength="128" required></label>
     </div>${error}<button class="button primary" type="submit">登录</button></form>
   </section>`;
@@ -66,56 +65,28 @@ export function planOutput(plan) {
   if (!plan) return `<section class="card"><div class="sectionhead"><h2>本次饮食方案</h2><span class="badge">一日三餐</span></div>
     ${empty("你的三餐计划将在这里出现", "输入你今天想怎么吃，或选择一个示例开始。")}</section>`;
   const closest = plan.status === "closest";
-  const parser = {
-    deepseek: "DeepSeek 在线解析",
-    deepseek_mixed: "DeepSeek 与本地校验",
-    llm: "在线大模型",
-    local: "本地中文解析",
-    local_fallback: "本地解析（DeepSeek 未给出可直接规划的结果）",
-  }[plan.intent?.interpreter];
-  const clauseStatus = {applied: "已转成规划条件", partial: "部分转成规划条件", inferred: "按日常偏好近似理解", context: "作为背景理解", unresolved: "未纳入本次规划"};
-  const clauseSource = {deepseek: "DeepSeek", deepseek_mixed: "DeepSeek 与本地校验", local: "本地校验"};
-  const reviewStatus = {met: "符合", unmet: "偏好未达成", ranked: "已参与排序"};
-  const coverage = plan.intent?.interpretation_coverage || [];
-  const review = plan.review || [];
-  const diag = plan.intent?.semantic_diagnostics;
-  const diagText = diag ? ({
-    not_configured: "未配置 DeepSeek，使用本地解析",
-    not_needed: "本次无需调用 DeepSeek",
-    http_error: "DeepSeek HTTP " + (diag.http_status || "错误") + "，使用有效结果或本地兜底",
-    network_error: "DeepSeek 网络连接失败，使用有效结果或本地兜底",
-    timeout: "DeepSeek 请求超时，使用有效结果或本地兜底",
-    filtered: "DeepSeek 未返回可用结果",
-    invalid_output: "模型结构化输出未通过校验，使用有效结果或本地兜底",
-    ok: "DeepSeek 返回响应 · 请求 " + diag.attempts + " 次" + (diag.repair === "semantic" ? " · 已尝试语义补全" : diag.repair === "format" ? " · 已尝试格式修复" : ""),
-  }[diag.state] || "") : "";
+  const skipped = plan.skipped_meals || [];
+  const displayMeals = skipped.length ? Object.keys(MEALS).map(meal =>
+    skipped.includes(meal) ? {meal, skipped: true} : plan.meals.find(d => d.meal === meal)) : plan.meals;
+  const detail = plan.explanation_detail;
   return `<section class="card"><div class="sectionhead"><h2>一日三餐方案</h2>
-    <span class="badge ${closest ? "warning" : ""}">${closest ? "近似方案" : "营养区间达标"}</span></div>
+    <span class="badge ${closest || skipped.length ? "warning" : ""}">${skipped.length ? "部分餐次方案" : closest ? "近似方案" : "营养区间达标"}</span></div>
     ${metrics(plan.totals, plan.targets.ranges)}
-    ${plan.meals.map((dish) => `<article class="meal">${visual(dish)}<div>
+    ${displayMeals.map((dish) => dish.skipped ? `<article class="meal">${visual(dish)}<div>
+      <p class="caption">${MEALS[dish.meal]}</p><h3>本餐未规划</h3><p class="caption">按你的要求不安排菜品</p>
+    </div><button class="button" data-action="log-skipped" data-meal="${dish.meal}">记一餐</button></article>` : `<article class="meal">${visual(dish)}<div>
       <p class="caption">${MEALS[dish.meal]} · ${dish.flavor}${dish.soft_texture ? " · 软口感" : ""}${dish.catalog_meal && dish.catalog_meal !== dish.meal ? " · 跨餐次搭配" : ""}</p><h3>${escape(dish.name)}</h3>
       <p class="caption">${dish.ingredients.map((i) => escape(i.name) + " " + num(i.grams) + "g").join(" · ")}</p>
       <p class="caption">食材合计约 ${num(dish.grams)} g · ${num(dish.nutrients.kcal)} kcal</p>
     </div><button class="button" data-action="log-plan" data-meal="${dish.meal}">记一餐</button></article>`).join("")}
-    ${review.length ? `<details><summary>核对每项需求</summary><div class="table-wrap"><table>
-      <thead><tr><th>餐次</th><th>条件</th><th>结果</th></tr></thead>
-      <tbody>${review.map((row) => `<tr><td>${escape(row.scope)}</td><td>${escape(row.rule)}</td>
-        <td>${reviewStatus[row.status]}${row.actual ? " · " + escape(row.actual) : ""}</td></tr>`).join("")}</tbody>
-    </table></div></details>` : ""}
     </section><section class="card"><h2 class="card-title">为什么这么搭配</h2>
-    ${parser ? `<p class="caption">需求解析 · ${parser}</p>` : ""}
-    ${diagText ? `<p class="caption">${escape(diagText)}</p>` : ""}
-    ${coverage.length ? `<details><summary>查看原话如何处理</summary><ul class="explanation">
-      ${coverage.map((clause) => `<li>${escape(clause.text)} · ${clauseStatus[clause.status]} · ${clauseSource[clause.source] || ""}</li>`).join("")}
-    </ul></details>` : ""}
     <p class="caption">筛选后有 ${plan.search.eligible_dishes} 道候选菜，比较了 ${num(plan.search.combinations)} 种组合。</p>
-    <ul class="explanation">${plan.explanation.map((line) => {
-      // Old saved plans retain their original snapshots. Present their previous
-      // numeric portion wording as the actual recipe weight when reopening them.
-      const dish = plan.meals.find(d => line.startsWith(MEALS[d.meal]));
-      const display = dish ? line.replace(/\d+(?:\.\d+)?\s*份(?=[），。])/g, "约 " + num(dish.grams) + " g 食材") : line;
-      return `<li>${escape(display)}</li>`;
-    }).join("")}</ul></section>`;
+    ${detail ? `<ul class="explanation">${detail.global.map(line => `<li>${escape(line)}</li>`).join("")}</ul>
+      ${detail.meals.map(part => `<h3>${MEALS[part.meal]}</h3><ul class="explanation">${part.lines.map(line => `<li>${escape(line)}</li>`).join("")}</ul>`).join("")}
+      <h3>需求落实情况</h3><p>${escape(detail.coverage)}</p>
+      <ul class="explanation">${detail.review.map(line => `<li>${escape(line)}</li>`).join("")}</ul>` :
+      `<p class="caption">历史方案由旧版生成，重新规划可获得逐餐核对与新版说明。</p><ul class="explanation">${(plan.explanation || []).map(line => `<li>${escape(line.replace(/\d+(?:\.\d+)?\s*份(?=[），。])/g,"相应用量"))}</li>`).join("")}</ul>`}</section>`;
+
 }
 
 export function plannerView(state) {
@@ -152,7 +123,7 @@ function pages(data, scope) {
 
 export function catalogView(state, data) {
   const admin = state.user.role === "admin";
-  return `${head("菜品库", "浏览不同餐次的菜品、食材配比与单份营养。", admin ?
+  return `${head(admin ? "菜品管理" : "菜品库", "浏览不同餐次的菜品、食材配比与单份营养。", admin ?
     '<button class="button primary" data-action="create-dish">添加菜品</button>' : "")}
     <div class="stack"><section class="card"><form id="filter" class="filters">
       <label class="field">搜索菜名<input name="q" maxlength="48" value="${escape(state.filter.q)}" placeholder="例如：糙米饭"></label>
@@ -166,8 +137,7 @@ export function catalogView(state, data) {
       <details><summary>食材与用量</summary><p class="caption">${dish.ingredients.map((i) =>
         `${escape(i.name)} ${num(i.grams)}g`).join(" · ")}</p>
         <p class="caption">蛋白质 ${num(dish.protein)}g · 碳水 ${num(dish.carbs)}g · 脂肪 ${num(dish.fat)}g</p></details>
-      <div class="actions"><button class="button" data-action="log-dish" data-id="${dish.id}">记录这道菜</button>
-        ${admin ? `<button class="button" data-action="image" data-id="${dish.id}">上传图片</button>` : ""}</div>
+      <div class="actions">${admin ? `<button class="button primary" data-action="edit-dish" data-id="${dish.id}">编辑菜品</button><button class="button" data-action="image" data-id="${dish.id}">上传图片</button>` : `<button class="button" data-action="log-dish" data-id="${dish.id}">记录这道菜</button>`}</div>
       </div></article>`).join("")}</div>` : empty("没有找到菜品", "试试其他菜名或餐次。")}
     </div>${pages(data, "catalog")}`;
 }
@@ -195,34 +165,39 @@ export function profileView({profile, ingredients, targets}) {
 
 export function recordsView(records, stats, plans) {
   const max = Math.max(1, ...stats.days.flatMap((day) => Object.values(day.meals).map((r) => r.kcal)));
-  return `${head("饮食记录", "记录实际吃过的菜，了解近一周的摄入结构。", '<a href="#catalog" class="button primary">从菜品库记一餐</a>')}
+  const unknown = Object.values(stats.unknown || {}).some(n => n > 0);
+  const mealEnergy = meal => meal.skipped ? "未进食" : !meal.entries ? "—" :
+    meal.unknown?.kcal ? (meal.kcal ? num(meal.kcal) + "＋未知" : "未知") : num(meal.kcal);
+  return `${head("饮食记录", "记录实际吃过的菜，了解近一周的摄入结构。", '<div class="actions"><a href="#catalog" class="button primary">从菜品库记一餐</a><button type="button" class="button" data-action="custom-record">自定义记餐</button></div>')}
   <div class="stack"><section class="card"><div class="sectionhead"><h2>近 7 天摄入汇总</h2>
     <span class="badge">${stats.recorded_days} 天有记录 · ${stats.records} 条记录</span></div>${metrics(stats.totals)}
+    ${unknown ? '<p class="caption">自定义记录中有未填写的营养数据，上方仅汇总已知数值，不代表完整实际摄入。</p>' : ""}
     <div class="sectionhead" style="margin:18px 0 4px"><h3>日期 × 餐次</h3><span class="caption">格内为记录能量（kcal）</span></div>
     <div class="table-wrap"><table><thead><tr><th scope="col">日期</th>${Object.values(MEALS).map(m => `<th scope="col">${m}</th>`).join("")}
     <th scope="col">全天</th></tr></thead><tbody>
     ${[...stats.days].reverse().map((day) => `<tr><th scope="row">${day.date.slice(5)}</th>
       ${Object.values(day.meals).map((meal) => `<td class="heat"><span class="level-${meal.entries ? Math.max(1, Math.ceil(4 * meal.kcal / max)) : 0}">
-      ${meal.entries ? num(meal.kcal) : "—"}</span></td>`).join("")}<td>${num(day.total.kcal)}</td></tr>`).join("")}
+      ${mealEnergy(meal)}</span></td>`).join("")}<td>${num(day.total.kcal)}${Object.values(day.meals).some(m => m.unknown?.kcal) ? "＋未知" : ""}</td></tr>`).join("")}
     </tbody></table></div></section>
   <section class="card"><h2 class="card-title">就餐明细</h2>${records.total ? `<div class="table-wrap"><table><thead>
     <tr><th>日期</th><th>餐次</th><th>菜品</th><th>食材用量</th><th>能量</th><th>操作</th></tr></thead><tbody>
-    ${records.items.map((r) => `<tr><td>${r.eaten_on}</td><td>${MEALS[r.meal]}</td><td>${escape(r.dish_name)}</td>
-      <td>${num(r.grams)} g</td><td>${num(r.kcal)} kcal</td><td><button class="button plain danger" data-action="delete-record"
-        data-id="${r.id}" data-value="${escape(r.dish_name)}">删除</button></td></tr>`).join("")}
+    ${records.items.map((r) => `<tr><td>${r.eaten_on}</td><td>${MEALS[r.meal]}</td><td>${escape(r.dish_name)}${r.record_kind === "custom" ? '<p class="caption">自定义</p>' : ""}</td>
+      <td>${r.record_kind === "skipped" ? "—" : r.grams == null ? escape(r.amount_note || "未填写") : num(r.grams) + " g" + (r.amount_note ? " · " + escape(r.amount_note) : "")}</td><td>${r.kcal == null ? "未知" : num(r.kcal) + " kcal"}</td>
+      <td><button class="button plain" data-action="edit-record" data-id="${r.id}" data-source="${r.record_source || "catalog"}">修改</button>
+        <button class="button plain danger" data-action="delete-record" data-id="${r.id}" data-source="${r.record_source || "catalog"}" data-value="${escape(r.dish_name)}">删除</button></td></tr>`).join("")}
     </tbody></table></div>${pages(records, "records")}` : empty("还没有就餐记录", "从已生成的饮食方案或菜品库记下实际吃过的一餐。")}</section>
   <section class="card"><h2 class="card-title">规划历史</h2>${plans.total ? `<div class="table-wrap"><table><thead>
     <tr><th>生成时间</th><th>需求</th><th>估算能量</th><th>操作</th></tr></thead><tbody>
     ${plans.items.map((p) => `<tr><td>${escape(new Date(p.created_at).toLocaleString("zh-CN", {hour12:false}))}</td>
       <td>${escape(p.request || "按画像规划")}</td><td>${num(p.totals.kcal)} kcal</td>
-      <td><button class="button" data-action="open-plan" data-id="${p.id}">查看方案</button></td></tr>`).join("")}
+      <td><button class="button" data-action="open-plan" data-id="${p.id}">查看方案</button> <button class="button plain danger" data-action="delete-plan" data-id="${p.id}" data-value="${escape(p.request || "按画像规划")}">删除</button></td></tr>`).join("")}
     </tbody></table></div>${pages(plans, "plans")}` : empty("还没有生成的方案", "生成的饮食规划会自动保存。")}</section></div>`;
 }
 
-export function logForm(dish, today) {
+export function logForm(dish, today, planId = "") {
   const plannedPortions = dish.portions ?? 1;
   const standardGrams = dish.standard_grams ?? dish.grams / plannedPortions;
-  return `<form id="record" data-id="${dish.dish_id ?? dish.id}" data-standard-grams="${standardGrams}" data-planned-grams="${dish.grams}" data-planned-portions="${plannedPortions}"><p>${escape(dish.name)}</p>
+  return `<form id="record" data-plan-id="${escape(planId)}" data-plan-meal="${dish.meal}" data-id="${dish.dish_id ?? dish.id}" data-standard-grams="${standardGrams}" data-planned-grams="${dish.grams}" data-planned-portions="${plannedPortions}"><p>${escape(dish.name)}</p>
     <div class="form-grid"><label class="field">就餐日期<input name="eaten_on" type="date" value="${today}" max="${today}" required></label>
     <label class="field">餐次<select name="meal">${options(MEALS, dish.meal)}</select></label></div>
     <label class="field">实际食材用量（g）<input name="grams" type="number" min="0.1" max="${standardGrams * 5}" step="any" value="${dish.grams}" required></label>
@@ -230,19 +205,58 @@ export function logForm(dish, today) {
     ${error}<button class="button primary" type="submit">保存记录</button></form>`;
 }
 
-export function recipeRow(ingredients) {
+export function actualRecordForm(catalog, today, record = null, preferredMeal = "breakfast", defaultKind = "custom") {
+  const kind = record?.record_kind ?? defaultKind;
+  const existingCatalog = kind === "catalog" && record;
+  const selectedId = existingCatalog ? record.dish_id : "";
+  const manual = kind === "custom" && record;
+  return `<form id="actual-record" data-id="${record?.id ?? ""}" data-source="${record?.record_source ?? "catalog"}">
+    <div class="form-grid"><label class="field">就餐日期<input name="eaten_on" type="date" value="${escape(record?.eaten_on ?? today)}" max="${today}" required></label>
+    <label class="field">餐次<select name="meal">${options(MEALS, record?.meal ?? preferredMeal)}</select></label></div>
+    <label class="field">实际就餐情况<select name="kind">${options({catalog:"选择菜品库菜品",custom:"自定义餐食",skipped:"整餐未进食"},kind)}</select></label>
+    <div class="stack" data-record-kind="catalog" ${kind !== "catalog" ? "hidden" : ""}>
+      <label class="field">实际吃的菜品<select name="dish_id" required>
+        <option value="">请选择菜品</option>
+        ${catalog.map(d => `<option value="${d.id}" data-grams="${d.grams}" ${String(selectedId) === String(d.id) ? "selected" : ""}>${escape(MEALS[d.meal] + " · " + d.name)}</option>`).join("")}
+      </select></label>
+      <label class="field">实际用量（g）<input type="number" name="catalog_grams" min="0.1" max="10000" step="any" value="${existingCatalog ? record.grams : ""}" required></label>
+      <p class="caption">按实际克数和菜品配方估算摄入营养。</p>
+    </div>
+    <div class="stack" data-record-kind="custom" ${kind !== "custom" ? "hidden" : ""}>
+      <label class="field">实际吃了什么<textarea name="name" rows="2" maxlength="240" placeholder="例如：一碗米饭、番茄炒蛋、半碗汤" required>${manual ? escape(record.dish_name) : ""}</textarea></label>
+      <label class="field">用量备注（选填）<input name="amount_note" maxlength="160" placeholder="例如：半碗、2 个、1 份" value="${manual ? escape(record.amount_note ?? "") : ""}"></label>
+      <label class="field">总重量（g，选填）<input type="number" name="custom_grams" min="0.1" max="10000" step="any" value="${manual ? record.grams ?? "" : ""}"></label>
+      <details><summary>填写已知的营养数据（选填）</summary><div class="form-grid">
+        ${Object.entries(NUTRIENTS).map(([key,[label,unit]]) => `<label class="field">${label}（${unit}）<input type="number" name="${key}" min="0" max="${key === "kcal" ? 100000 : 10000}" step="any" value="${manual ? record[key] ?? "" : ""}"></label>`).join("")}
+        </div><p class="caption">不知道可留空，系统不会编造营养数值。</p></details>
+    </div>
+    <div data-record-kind="skipped" ${kind !== "skipped" ? "hidden" : ""}><p class="caption">记录所选日期和餐次实际没有进食，不会记录任何菜品或摄入量。</p></div>
+    ${error}<button class="button primary" type="submit">${record ? "保存修改" : "保存记录"}</button></form>`;
+}
+
+export function recipeRow(ingredients, item = {}) {
   return `<div class="ingredient-row"><label class="field">食材<select name="ingredient" required>
-    <option value="">选择食材</option>${options(Object.fromEntries(ingredients.map(i => [i.id, i.name])))}</select></label>
-    <label class="field">克数<input name="grams" type="number" min="1" max="1000" required></label>
+    <option value="">选择食材</option>${options(Object.fromEntries(ingredients.map(i => [i.id, i.name])), item.id)}</select></label>
+    <label class="field">克数<input name="grams" type="number" min="1" max="1000" value="${item.grams ?? ""}" required></label>
     <button class="button" type="button" data-action="remove-ingredient" aria-label="移除该食材">×</button></div>`;
 }
 
-export function dishForm(ingredients) {
-  return `<form id="add-dish"><label class="field">菜名<input name="name" maxlength="48" required></label>
-    <div class="form-grid"><label class="field">适用餐次<select name="meal">${options(MEALS)}</select></label>
-    <label class="field">口味<select name="flavor">${options(FLAVORS)}</select></label></div>
-    <label class="field">菜品描述<input name="description" maxlength="160"></label>
-    <div id="recipe-rows" class="stack">${recipeRow(ingredients)}</div>
+export function dishForm(ingredients, dish = null) {
+  return `<form id="${dish ? "edit-dish" : "add-dish"}" data-id="${dish?.id ?? ""}"><label class="field">菜名<input name="name" maxlength="48" value="${escape(dish?.name ?? "")}" required></label>
+    <div class="form-grid"><label class="field">适用餐次<select name="meal">${options(MEALS, dish?.meal)}</select></label>
+    <label class="field">口味<select name="flavor">${options(FLAVORS, dish?.flavor)}</select></label></div>
+    <label class="field">菜品描述<input name="description" maxlength="160" value="${escape(dish?.description ?? "")}"></label>
+    <div id="recipe-rows" class="stack">${dish ? dish.ingredients.map(i => recipeRow(ingredients, i)).join("") : recipeRow(ingredients)}</div>
     <button class="button" type="button" data-action="add-ingredient">＋ 添加食材</button>
     ${error}<button class="button primary" type="submit">保存菜品</button></form>`;
+}
+
+export function usersView(state, data) {
+  return `${head("用户管理", "创建普通用户、重置密码或停用账号。", '<button class="button primary" data-action="create-user">新增用户</button>')}
+    <section class="card"><form id="user-filter" class="filters"><label class="field">搜索用户<input name="q" maxlength="48" value="${escape(state.userFilter)}" placeholder="账号或称呼"></label><button class="button primary" type="submit">搜索</button></form>
+    ${data.items.length ? `<div class="table-wrap"><table><thead><tr><th>账号</th><th>称呼</th><th>角色</th><th>状态</th><th>操作</th></tr></thead><tbody>
+    ${data.items.map(u => `<tr><td>${escape(u.username)}</td><td>${escape(u.display_name ?? "")}</td><td>${u.role === "admin" ? "管理员" : "普通用户"}</td><td>${u.enabled ? "正常" : "已停用"}</td><td>
+    ${u.role === "member" ? `<button class="button" data-action="reset-password" data-id="${u.id}" data-value="${escape(u.username)}">重置密码</button>
+    <button class="button ${u.enabled ? "danger" : ""}" data-action="set-enabled" data-id="${u.id}" data-enabled="${!u.enabled}" data-value="${escape(u.username)}">${u.enabled ? "停用" : "启用"}</button>` : "—"}</td></tr>`).join("")}
+    </tbody></table></div>${pages(data, "users")}` : empty("未找到用户", "试试其他账号或称呼。")}</section>`;
 }

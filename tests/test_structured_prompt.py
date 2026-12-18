@@ -18,6 +18,17 @@ def reply(content, finish="stop", code=200):
                           json={"choices": [{"finish_reason": finish, "message": {"content": content}}]})
 
 
+def setUpModule():
+    global explanation_patch
+    explanation_patch = patch("backend.intent_client.DeepSeekIntentClient.explain_plan",
+                              return_value=(None, {"state": "invalid_output", "attempts": 1}))
+    explanation_patch.start()
+
+
+def tearDownModule():
+    explanation_patch.stop()
+
+
 class StructuredPrompt(unittest.TestCase):
     def setUp(self):
         folder = self.enterContext(TemporaryDirectory())
@@ -46,7 +57,7 @@ class StructuredPrompt(unittest.TestCase):
         self.assertEqual(context["food_aliases"]["西红柿"], ["番茄"])
         self.assertIn("面条类", context["recipe_tags_by_meal"]["breakfast"])
         self.assertIn("格式修复", second["messages"][-1]["content"])
-        self.assertEqual(response.json()["intent"]["prompt_version"], "semantic-grounded-v3")
+        self.assertEqual(response.json()["intent"]["prompt_version"], "meal-scoped-v5-actual-v6")
         self.assertEqual(response.json()["intent"]["meals"]["lunch"]["flavor"], "微辣")
         self.assertEqual(response.json()["intent"]["meals"]["dinner"]["portion_size"], "smaller")
         self.assertEqual(response.json()["meals"][1]["flavor"], "微辣")

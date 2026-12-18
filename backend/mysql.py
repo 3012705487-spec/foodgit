@@ -96,6 +96,7 @@ class MySQLStore(Store):
                     name = statement.split()[2]
                     if name not in existing:
                         db.execute(statement)
+                self.upgrade(db)
                 if seed:
                     self.seed(db)
                 db.connection.commit()

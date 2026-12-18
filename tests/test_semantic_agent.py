@@ -30,6 +30,17 @@ def unresolved(idx, required=True):
     return {"id": idx, "status": "unresolved", "reason": "ambiguous", "required": required}
 
 
+def setUpModule():
+    global explanation_patch
+    explanation_patch = patch("backend.intent_client.DeepSeekIntentClient.explain_plan",
+                              return_value=(None, {"state": "invalid_output", "attempts": 1}))
+    explanation_patch.start()
+
+
+def tearDownModule():
+    explanation_patch.stop()
+
+
 class SemanticAgent(unittest.TestCase):
     def setUp(self):
         folder = self.enterContext(TemporaryDirectory())

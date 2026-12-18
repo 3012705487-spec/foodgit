@@ -124,3 +124,41 @@ CREATE TABLE IF NOT EXISTS document_outbox (
     INDEX idx_outbox_pending (delivered, plan_id),
     FOREIGN KEY (plan_id) REFERENCES plans(id) ON DELETE CASCADE
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+
+-- Additive v5 migrations: preserve user history and built-in recipe identity.
+CREATE TABLE IF NOT EXISTS disabled_users (
+    user_id INT PRIMARY KEY,
+    FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+CREATE TABLE IF NOT EXISTS seed_recipes (
+    seed_name VARCHAR(48) PRIMARY KEY,
+    dish_id INT NOT NULL UNIQUE,
+    FOREIGN KEY (dish_id) REFERENCES dishes(id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+CREATE TABLE IF NOT EXISTS intake_record_weights (
+    record_id INT PRIMARY KEY,
+    grams DOUBLE NOT NULL,
+    FOREIGN KEY (record_id) REFERENCES intake_records(id) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+CREATE TABLE IF NOT EXISTS document_deletions (
+    plan_id CHAR(32) PRIMARY KEY,
+    user_id INT NOT NULL
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+
+-- Actual meals entered without a catalog recipe - additive migration.
+CREATE TABLE IF NOT EXISTS manual_intake_records (
+    id INT PRIMARY KEY AUTO_INCREMENT,
+    user_id INT NOT NULL,
+    record_kind ENUM('custom', 'skipped') NOT NULL,
+    dish_name VARCHAR(240) NOT NULL,
+    eaten_on CHAR(10) NOT NULL,
+    meal ENUM('breakfast', 'lunch', 'dinner') NOT NULL,
+    grams DOUBLE,
+    amount_note VARCHAR(160),
+    kcal DOUBLE,
+    protein DOUBLE,
+    carbs DOUBLE,
+    fat DOUBLE,
+    INDEX idx_manual_intake_user_date (user_id, eaten_on, id),
+    FOREIGN KEY (user_id) REFERENCES users(id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;

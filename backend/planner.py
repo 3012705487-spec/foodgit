@@ -1,5 +1,6 @@
 """Select three catalog dishes and portions under the validated meal constraints."""
 from dataclasses import dataclass
+from copy import deepcopy
 from math import ceil, floor
 
 from .recipe_tags import SOFT_DISH_NAMES
@@ -23,6 +24,7 @@ class Choice:
     nutrients: tuple[int, ...]
     cost: float
     hits: int
+    missed: int = 0
 
 
 def matches_group(group, dish_id, ingredient_ids):
@@ -90,6 +92,8 @@ def build_options(catalog, goal_energy, intent, recent, food_groups):
     for dish in catalog:
         meal = dish["meal"]
         prefs = meals.get(meal, {})
+        if prefs.get("skip_meal"):
+            continue
         ingredients = dish["ingredients"]
         ingredient_ids = {item["id"] for item in ingredients}
         excluded = set(intent["excluded_ids"]) | set(prefs.get("excluded_ids", ()))
@@ -145,14 +149,29 @@ def build_options(catalog, goal_energy, intent, recent, food_groups):
                     + portion_weight * abs(portion - preferred_portion)
                     + 0.10 * (portion != 1)
                     + 2 * preferred_gap(nutrients, preferences_by_meal[meal]))
-            options[meal].append(Choice(dish, portion, nutrients, cost, hits))
+            missing_foods = sum(not matches_group(group, dish["id"], ingredient_ids)
+                                for group in prefs.get("explicit_food_preferences", prefs.get("prefer", ())))
+            # Explicit, verifiable per-meal preferences are counted individually;
+            # the default profile taste and inferred semantic signals remain ranking costs.
+            missed = (missing_foods + int(bool(prefs.get("flavor")) and dish["flavor"] != prefs["flavor"])
+                      + int(bool(prefs.get("soft_texture")) and dish["name"] not in SOFT_DISH_NAMES)
+                      + int(bool(meal_size) and not meets_energy_preference(meal_size, nutrients[0] / 10,
+                                                round(goal_energy * shares[meal], 1)))
+                      + sum(matches_group(group, dish["id"], ingredient_ids) for group in prefs.get("avoid", ())))
+            options[meal].append(Choice(dish, portion, nutrients, cost, hits, missed))
         eligible_count += len(options[meal]) > previous_count
+    for meal, prefs in meals.items():
+        if prefs.get("skip_meal"):
+            # Internal search sentinel only; it never becomes a persisted dish,
+            # nor a recipe or a nutrition recommendation.
+            options[meal] = [Choice({"id": None, "meal": meal, "name": "未安排", "ingredients": []},
+                                    0, (0, 0, 0, 0), 0, 0, 0)]
     for choices in options.values():
-        choices.sort(key=lambda choice: choice.cost)
+        choices.sort(key=lambda choice: (choice.missed, choice.cost))
     return options, eligible_count
 
 
-def find_combination(options, targets, required_mask, preferred_mask):
+def scoring_context(targets):
     preferred = targets.get("preferred_ranges", {})
     bands = []
     for key in NUTRIENTS:
@@ -163,6 +182,31 @@ def find_combination(options, targets, required_mask, preferred_mask):
         bands.append((round(low, 8), round(high, 8), (2 if key == "kcal" else 1) / divisor))
     goal = targets["energy_center"] * 10
     strict = nutrient_limits(targets.get("requested_ranges", {}))
+    return bands, goal, strict
+
+
+def repeated_dishes(choices):
+    ids = [c.dish["id"] for c in choices if c.dish["id"] is not None]
+    return len(ids) - len(set(ids))
+
+
+def assess_combination(choices, context, required_mask, preferred_mask):
+    bands, goal, strict = context
+    hits = 0
+    for choice in choices:
+        hits |= choice.hits
+    totals = tuple(sum(c.nutrients[i] for c in choices) for i in range(len(NUTRIENTS)))
+    if hits & required_mask != required_mask or any(not low <= totals[i] <= high for i, low, high in strict):
+        return None
+    misses = sum(c.missed for c in choices) + (preferred_mask & ~hits).bit_count()
+    gap = sum(weight * max(low - value, value - high, 0)
+              for value, (low, high, weight) in zip(totals, bands))
+    fit = sum(c.cost for c in choices) + 1.8 * abs(totals[0] - goal) / goal + 0.16 * repeated_dishes(choices)
+    return (misses, gap, fit)
+
+
+def find_combination(options, targets, required_mask, preferred_mask):
+    bands, goal, strict = scoring_context(targets)
     breakfasts, lunches, dinners = (options[meal] for meal in MEALS)
     d_min = tuple(map(min, zip(*(choice.nutrients for choice in dinners))))
     d_max = tuple(map(max, zip(*(choice.nutrients for choice in dinners))))
@@ -171,16 +215,23 @@ def find_combination(options, targets, required_mask, preferred_mask):
         d_mask |= choice.hits
 
     best = None
-    best_score = (float("inf"), float("inf"))
+    best_score = (float("inf"), float("inf"), float("inf"))
     checked = 0
+    l_min_miss = min(c.missed for c in lunches)
+    d_min_miss = min(c.missed for c in dinners)
+    l_min_cost = min(c.cost for c in lunches)
+    d_min_cost = min(c.cost for c in dinners)
     for breakfast in breakfasts:
-        # Sorted costs and non-negative remaining penalties provide an exact
-        # lower bound once a zero nutritional-gap combination has been found.
-        if best_score[0] == 0 and breakfast.cost + lunches[0].cost + dinners[0].cost >= best_score[1]:
+        if breakfast.missed + l_min_miss + d_min_miss > best_score[0]:
+            break
+        if best_score[:2] == (0, 0) and breakfast.cost + l_min_cost + d_min_cost >= best_score[2]:
             break
         for lunch in lunches:
+            pair_missing = breakfast.missed + lunch.missed
+            if pair_missing + d_min_miss > best_score[0]:
+                break
             pair_cost = breakfast.cost + lunch.cost
-            if best_score[0] == 0 and pair_cost + dinners[0].cost >= best_score[1]:
+            if best_score[:2] == (0, 0) and pair_cost + d_min_cost >= best_score[2]:
                 break
             pair_hits = breakfast.hits | lunch.hits
             possible_hits = pair_hits | d_mask
@@ -189,36 +240,41 @@ def find_combination(options, targets, required_mask, preferred_mask):
             pair = tuple(a + b for a, b in zip(breakfast.nutrients, lunch.nutrients))
             if any(pair[i] + d_max[i] < low or pair[i] + d_min[i] > high for i, low, high in strict):
                 continue
-
-            # Best possible score for this pair. Each bound is optimistic about
-            # dinner, so pruning cannot discard a better combination.
-            gap_bound = sum(
-                weight * max(low - (p + hi), p + lo - high, 0)
-                for p, lo, hi, (low, high, weight) in zip(pair, d_min, d_max, bands)
-            )
-            preference_bound = 0.18 * (preferred_mask & ~possible_hits).bit_count()
+            # All bounds are optimistic. Explicit meal-local preferences count
+            # separately; unspecified daily preferences need one matching meal.
+            missing_bound = pair_missing + d_min_miss + (preferred_mask & ~possible_hits).bit_count()
+            gap_bound = sum(weight * max(low - (p + hi), p + lo - high, 0)
+                            for p, lo, hi, (low, high, weight) in zip(pair, d_min, d_max, bands))
             energy_bound = 1.8 * max(goal - pair[0] - d_max[0], pair[0] + d_min[0] - goal, 0) / goal
-            if (gap_bound, pair_cost + dinners[0].cost + energy_bound + preference_bound) >= best_score:
+            if (missing_bound, gap_bound, pair_cost + d_min_cost + energy_bound) >= best_score:
                 continue
 
             for dinner in dinners:
+                local_missing = pair_missing + dinner.missed
+                if local_missing > best_score[0]:
+                    break
                 cost = pair_cost + dinner.cost
-                if gap_bound == best_score[0] and cost + energy_bound + preference_bound >= best_score[1]:
+                # The remaining dinners are sorted by (missing, cost).
+                if (local_missing + (preferred_mask & ~possible_hits).bit_count() == best_score[0]
+                        and gap_bound == best_score[1] and cost + energy_bound >= best_score[2]):
                     break
                 hits = pair_hits | dinner.hits
                 if hits & required_mask != required_mask:
+                    continue
+                missing = local_missing + (preferred_mask & ~hits).bit_count()
+                if missing > best_score[0]:
                     continue
                 totals = tuple(a + b for a, b in zip(pair, dinner.nutrients))
                 if any(not low <= totals[i] <= high for i, low, high in strict):
                     continue
                 checked += 1
-                repeats = 3 - len({breakfast.dish["id"], lunch.dish["id"], dinner.dish["id"]})
-                fit = cost + 1.8 * abs(totals[0] - goal) / goal + 0.18 * (preferred_mask & ~hits).bit_count() + 0.16 * repeats
-                if best_score[0] == 0 and fit >= best_score[1]:
+                repeats = repeated_dishes((breakfast, lunch, dinner))
+                fit = cost + 1.8 * abs(totals[0] - goal) / goal + 0.16 * repeats
+                if missing == best_score[0] and best_score[1] == 0 and fit >= best_score[2]:
                     continue
                 gap = sum(weight * max(low - value, value - high, 0)
                           for value, (low, high, weight) in zip(totals, bands))
-                score = (gap, fit)
+                score = (missing, gap, fit)
                 if score < best_score:
                     best_score = score
                     best = (breakfast, lunch, dinner, totals)
@@ -228,11 +284,34 @@ def find_combination(options, targets, required_mask, preferred_mask):
 def plan_meals(catalog, targets, intent, recent):
     required = intent.get("require", [])
     preferred = intent.get("prefer", [])
+    by_meal = intent.get("meals", {})
+    skipped = [m for m in MEALS if by_meal.get(m, {}).get("skip_meal")]
+    if len(skipped) == len(MEALS):
+        raise Invalid("所有餐次都未安排，没有需要生成的餐食。请至少选择一个需要规划的餐次。")
+    for meal in skipped:
+        prefs = by_meal[meal]
+        if prefs.get("require") or any((bounds.get("min") or 0) > 0 for bounds in prefs.get("nutrients", {}).values()):
+            raise Invalid(f"{MEAL_NAMES[meal]}同时要求不安排及必选菜品或正数营养下限，请确认。")
+    # A partial plan keeps each active meal's usual allocation. This is a
+    # planning coverage choice, not a reduced daily nutrition recommendation.
+    # Explicit daily hard bounds remain hard; original daily targets are kept
+    # for the user's display and independent review.
+    shares = meal_share_targets(by_meal)
+    search_targets = targets
+    if skipped:
+        fraction = sum(shares[m] for m in MEALS if m not in skipped)
+        search_targets = deepcopy(targets)
+        search_targets["energy_center"] = max(1, targets["energy_center"] * fraction)
+        for key, band in search_targets["ranges"].items():
+            if key not in targets.get("requested_ranges", {}):
+                band["min"] *= fraction
+                band["max"] *= fraction
     options, eligible_count = build_options(catalog, targets["energy_center"], intent, recent, required + preferred)
     # A dish's usual meal category is not a dietary restriction. Only when a
     # meal has no hard-compatible options, look for an existing recipe from
     # the other meal categories; run the exact same strict filters again.
-    alternates = [meal for meal, choices in options.items() if not choices]
+    alternates = [meal for meal, choices in options.items()
+                  if meal not in skipped and (not choices or min(c.missed for c in choices) > 0)]
     if alternates:
         cross_catalog = [
             dict(dish, meal=meal, catalog_meal=dish["meal"])
@@ -240,15 +319,22 @@ def plan_meals(catalog, targets, intent, recent):
         ]
         cross_options, _ = build_options(cross_catalog, targets["energy_center"], intent, recent, required + preferred)
         for meal in alternates:
-            options[meal] = cross_options[meal]
-        eligible_count = len({c.dish["id"] for choices in options.values() for c in choices})
+            existing = options[meal]
+            cross = cross_options[meal]
+            if not existing:
+                options[meal] = cross
+            elif cross:
+                best_native = min(c.missed for c in existing)
+                options[meal] = sorted(existing + [c for c in cross if c.missed < best_native],
+                                       key=lambda c: (c.missed, c.cost))
+        eligible_count = len({c.dish["id"] for choices in options.values() for c in choices if c.dish["id"] is not None})
     missing = [MEAL_NAMES[meal] for meal, choices in options.items() if not choices]
     if missing:
         raise Invalid(f"{'、'.join(missing)}在全菜库中没有符合硬性条件的配方与用量。请确认该餐的忌口、必选项或营养范围。")
 
     required_mask = (1 << len(required)) - 1
     preferred_mask = ((1 << len(preferred)) - 1) << len(required)
-    best, checked = find_combination(options, targets, required_mask, preferred_mask)
+    best, checked = find_combination(options, search_targets, required_mask, preferred_mask)
     if best is None:
         strict_requirements = []
         if required:
@@ -257,11 +343,9 @@ def plan_meals(catalog, targets, intent, recent):
             strict_requirements.append("指定营养区间")
         raise Invalid("符合忌口的菜品暂时无法同时满足" + "和".join(strict_requirements) + "。请确认这些条件是否可以调整。")
 
-    by_meal = intent.get("meals", {})
-    shares = meal_share_targets(by_meal)
     size_preferences = {}
     for meal, prefs in by_meal.items():
-        if size := prefs.get("portion_size"):
+        if meal not in skipped and (size := prefs.get("portion_size")):
             target = round(targets["energy_center"] * shares[meal], 1)
             candidate_dishes = {
                 choice.dish["id"] for choice in options[meal]
@@ -273,9 +357,81 @@ def plan_meals(catalog, targets, intent, recent):
                 "candidate_dishes": len(candidate_dishes),
             }
 
+    # Facts used by the explanation layer. Counts use distinct catalog recipes
+    # that passed the hard per-meal filters (not the number of portion variants).
+    meal_evidence = {}
+    context = scoring_context(search_targets)
+    selected = list(best[:3])
+    chosen_score = assess_combination(selected, context, required_mask, preferred_mask)
+    for index, (meal, choices) in enumerate(options.items()):
+        if meal in skipped:
+            meal_evidence[meal] = {"target_kcal": 0, "eligible_dishes": 0, "global_food_candidates": []}
+            continue
+        stats = []
+        for group in intent.get("prefer", []) + intent.get("require", []):
+            matching = [c for c in choices if matches_group(
+                group, c.dish["id"], {i["id"] for i in c.dish["ingredients"]})]
+            entry = {"name": group["name"], "candidate_count": len({c.dish["id"] for c in matching})}
+            if matching and not matches_group(group, selected[index].dish["id"],
+                                             {i["id"] for i in selected[index].dish["ingredients"]}):
+                # If a day-level item appears exactly once, explicitly compare
+                # moving it to the other meal while keeping the third fixed.
+                # This is a stronger explanation than simply adding it twice.
+                matched_indices = [
+                    i for i, c in enumerate(selected)
+                    if matches_group(group, c.dish["id"], {item["id"] for item in c.dish["ingredients"]})]
+                move = len(matched_indices) == 1
+                alternatives = []
+                move_info = {}
+                if move:
+                    source_index = matched_indices[0]
+                    source_meal = MEALS[source_index]
+                    replacements = [
+                        c for c in options[source_meal] if not matches_group(
+                            group, c.dish["id"], {item["id"] for item in c.dish["ingredients"]})]
+                    move_info = {"comparison": "move", "source_meal": source_meal}
+                    if replacements:
+                        constrained = {m: [selected[i]] for i, m in enumerate(MEALS)}
+                        constrained[meal] = matching
+                        constrained[source_meal] = replacements
+                        trial, _ = find_combination(constrained, search_targets, required_mask, preferred_mask)
+                        if trial is not None:
+                            score = assess_combination(trial[:3], context, required_mask, preferred_mask)
+                            alternatives.append((score, trial[index]))
+                            move_info["source_replacement"] = trial[source_index].dish["name"]
+                else:
+                    for candidate in matching:
+                        trial = selected.copy()
+                        trial[index] = candidate
+                        score = assess_combination(trial, context, required_mask, preferred_mask)
+                        if score is not None:
+                            alternatives.append((score, candidate))
+                if alternatives:
+                    score, candidate = min(alternatives, key=lambda pair: pair[0])
+                    if score[0] > chosen_score[0]:
+                        reason = "more_explicit_misses"
+                    elif score[1] > chosen_score[1] + 1e-8:
+                        reason = "larger_nutrition_gap"
+                    elif score[2] > chosen_score[2] + 1e-8:
+                        reason = "higher_combination_cost"
+                    else:
+                        reason = "no_advantage"
+                    entry["alternative"] = {"name": candidate.dish["name"],
+                                            "kcal": candidate.nutrients[0] / 10, "reason": reason, **move_info}
+                else:
+                    entry["alternative"] = {"reason": "hard_conflict", **move_info}
+            stats.append(entry)
+        meal_evidence[meal] = {
+            "target_kcal": round(targets["energy_center"] * shares[meal], 1),
+            "eligible_dishes": len({c.dish["id"] for c in choices}),
+            "global_food_candidates": stats,
+        }
+
     meals = []
     for choice in best[:3]:
         dish, portion = choice.dish, choice.portion
+        if dish["id"] is None:
+            continue
         meals.append({
             "dish_id": dish["id"], "name": dish["name"], "meal": dish["meal"], "flavor": dish["flavor"],
             "description": dish["description"], "portions": portion,
@@ -294,7 +450,8 @@ def plan_meals(catalog, targets, intent, recent):
         for key, band in targets["ranges"].items() if not band["min"] <= totals[key] <= band["max"]
     ]
     return {
-        "status": "closest" if deviations else "matched", "meals": meals, "totals": totals,
-        "deviations": deviations, "size_preferences": size_preferences,
+        "status": "partial" if skipped else ("closest" if deviations else "matched"), "meals": meals, "totals": totals,
+        "skipped_meals": skipped,
+        "deviations": deviations, "size_preferences": size_preferences, "meal_evidence": meal_evidence,
         "search": {"eligible_dishes": eligible_count, "combinations": checked, "alternate_meals": alternates},
     }
