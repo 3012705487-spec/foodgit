@@ -22,7 +22,7 @@ def migrate(source, plan_root, target, legacy_mongo=None):
     with sqlite3.connect(source_uri, uri=True) as old:
         old.row_factory = sqlite3.Row
         rows_by_table = {table: [dict(row) for row in old.execute(f"SELECT * FROM {table}")] for table in TABLES}
-        for table in ("disabled_users", "seed_recipes", "intake_record_weights", "manual_intake_records"):
+        for table in ("disabled_users", "seed_recipes", "intake_record_weights", "manual_intake_records", "catalog_intake_amounts", "manual_intake_estimates"):
             if old.execute("SELECT 1 FROM sqlite_master WHERE name=? AND type='table'", (table,)).fetchone():
                 rows_by_table[table] = [dict(row) for row in old.execute(f"SELECT * FROM {table}")]
         has_plans = old.execute("SELECT 1 FROM sqlite_master WHERE name='plans'").fetchone()

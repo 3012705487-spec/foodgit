@@ -1,4 +1,4 @@
-import { $, escape, loginView, plannerView, planOutput, catalogView, profileView, recordsView, logForm, actualRecordForm, dishForm, recipeRow, usersView } from "./views.js";
+import { $, escape, loginView, plannerView, planOutput, catalogView, profileView, recordsView, logForm, actualRecordForm, dishForm, recipeRow, usersView, quantityFactor, num } from "./views.js";
 
 const main = $("#content");
 const dialog = $("#dialog");
@@ -60,7 +60,7 @@ function showLogin() {
   ++revision;
   $("#navigation").hidden = true;
   $("#account").textContent = "";
-  main.innerHTML = loginView();
+  main.innerHTML = loginView(location.hash === "#register");
 }
 
 function renderTop(page) {
@@ -150,9 +150,30 @@ function openDialog(title, html) {
 }
 
 function recordMeal(dish, planId = "") {
-  if (dish) openDialog("记下一餐", logForm(dish, state.today, planId));
+  if (dish) {
+    openDialog("记下一餐", logForm(dish, state.today, planId));
+    syncQuantity($("#record", dialog));
+  }
 }
 
+function syncQuantity(form) {
+  const actual = form.id === "actual-record";
+  if (actual && form.elements.kind.value !== "catalog") return;
+  const option = actual ? form.elements.dish_id.selectedOptions[0] : null;
+  const oldDish = actual && String(form.elements.dish_id.value) === form.dataset.oldDish;
+  const baseGrams = Number(actual ? (oldDish ? form.dataset.oldBaseGrams : option?.dataset.grams) : form.dataset.standardGrams);
+  const baseKcal = Number(actual ? (oldDish ? form.dataset.oldBaseKcal : option?.dataset.kcal) : form.dataset.standardKcal);
+  const input = form.elements[actual ? "catalog_grams" : "grams"];
+  const qty = form.elements.quantity.value;
+  const factor = quantityFactor(qty);
+  const usingGrams = qty === "grams";
+  const wrapper = $("[data-grams-field]", form);
+  wrapper.hidden = !usingGrams;
+  input.disabled = !usingGrams;
+  const grams = usingGrams ? Number(input.value) : baseGrams * factor;
+  const preview = $("[data-quantity-preview]", form);
+  preview.textContent = baseGrams > 0 && grams > 0 ? `本菜品标准一份约 ${num(baseGrams)} g；本次约 ${num(grams)} g · ${num(baseKcal * grams / baseGrams)} kcal` : "请选择菜品及用量。";
+}
 function updateActualFields(form) {
   const kind = form.elements.kind.value;
   for (const group of form.querySelectorAll("[data-record-kind]")) {
@@ -160,6 +181,7 @@ function updateActualFields(form) {
     group.hidden = !active;
     for (const field of group.querySelectorAll("input,select,textarea")) field.disabled = !active;
   }
+  if (kind === "catalog") syncQuantity(form);
 }
 async function openActualRecord(record = null, meal = "breakfast", kind = "custom") {
   const current = revision, token = state.token;
@@ -176,12 +198,23 @@ async function openActualRecord(record = null, meal = "breakfast", kind = "custo
 
 document.addEventListener("change", (e) => {
   const form = e.target.form;
+  if (form?.id === "record") {
+    if (e.target.name === "quantity") {
+      if (e.target.value === "grams" && !form.elements.grams.value) form.elements.grams.value = form.dataset.plannedGrams;
+      syncQuantity(form);
+    }
+    return;
+  }
   if (form?.id !== "actual-record") return;
   if (e.target.name === "kind") updateActualFields(form);
   if (e.target.name === "dish_id") {
     const option = e.target.selectedOptions[0];
     form.elements.catalog_grams.value = option?.dataset.grams || "";
   }
+  if (e.target.name === "quantity" && !form.elements.catalog_grams.value) {
+    form.elements.catalog_grams.value = form.elements.dish_id.selectedOptions[0]?.dataset.grams || "";
+  }
+  if (["dish_id", "quantity"].includes(e.target.name)) syncQuantity(form);
 });
 
 function draft(form) {
@@ -190,7 +223,21 @@ function draft(form) {
 }
 
 document.addEventListener("input", (e) => {
-  if (e.target.form?.id === "plan") draft(e.target.form);
+  const form = e.target.form;
+  if (form?.id === "plan") draft(form);
+  if (form?.id === "record" && e.target.name === "grams") syncQuantity(form);
+  if (form?.id === "actual-record") {
+    if (e.target.name === "catalog_grams") syncQuantity(form);
+    else if (["name","amount_note","custom_grams","kcal","protein","carbs","fat"].includes(e.target.name)) {
+      const edited = e.target.name === "custom_grams" ? "grams" : e.target.name;
+      let estimated = (form.dataset.estimated || "").split(",").filter(Boolean).filter(k => k !== edited);
+      if (["name","amount_note","custom_grams"].includes(e.target.name)) {
+        for (const key of estimated) form.elements[key === "grams" ? "custom_grams" : key].value = "";
+        estimated = [];
+      }
+      form.dataset.estimated = estimated.join(",");
+    }
+  }
   if (e.target.name === "exclude") {
     const box = e.target.closest("details");
     const count = box.querySelectorAll("input:checked").length;
@@ -213,6 +260,13 @@ document.addEventListener("submit", async (e) => {
     switch (form.id) {
       case "login":
         await login(data.username, data.password);
+        break;
+      case "register":
+        if (data.password !== data.confirm_password) throw new Error("两次输入的密码不一致。");
+        await api("/auth/register", {method: "POST", data: {username: data.username, display_name: data.display_name, password: data.password}});
+        history.replaceState(null, "", "#profile");
+        await login(data.username, data.password);
+        notice("注册成功，请完善个人画像。");
         break;
       case "plan": {
         draft(form);
@@ -244,7 +298,8 @@ document.addEventListener("submit", async (e) => {
         const portions = grams === Number(form.dataset.plannedGrams)
           ? Number(form.dataset.plannedPortions) : grams / Number(form.dataset.standardGrams);
         await api("/records", {method: "POST", data: {
-          eaten_on: data.eaten_on, meal: data.meal, dish_id: Number(form.dataset.id), portions,
+          eaten_on: data.eaten_on, meal: data.meal, dish_id: Number(form.dataset.id),
+          ...(data.quantity === "grams" ? {portions} : {quantity: data.quantity}),
           ...(form.dataset.planId ? {plan_id: form.dataset.planId, plan_meal: form.dataset.planMeal} : {}),
         }});
         dialog.close();
@@ -256,22 +311,24 @@ document.addEventListener("submit", async (e) => {
         const payload = {kind: data.kind, eaten_on: data.eaten_on, meal: data.meal};
         if (payload.kind === "catalog") {
           payload.dish_id = Number(data.dish_id);
-          payload.grams = Number(data.catalog_grams);
+          if (data.quantity === "grams") payload.grams = Number(data.catalog_grams);
+          else payload.quantity = data.quantity;
         } else if (payload.kind === "custom") {
           payload.name = data.name;
+          payload.estimate_missing = formData.has("estimate_missing");
           payload.amount_note = data.amount_note || null;
           payload.grams = numberOrNull(data.custom_grams);
           for (const key of ["kcal", "protein", "carbs", "fat"]) payload[key] = numberOrNull(data[key]);
         }
         const editing = Boolean(form.dataset.id);
-        await api(editing ? "/records/" + form.dataset.id + "?source=" + encodeURIComponent(form.dataset.source) : "/records/actual",
+        const saved = await api(editing ? "/records/" + form.dataset.id + "?source=" + encodeURIComponent(form.dataset.source) : "/records/actual",
           {method: editing ? "PUT" : "POST", data: payload});
         dialog.close();
         if (route() === "records") {
           if (!editing) state.pages.records = 1;
           await render();
         }
-        notice(editing ? "就餐记录已修改" : "就餐记录已保存");
+        notice((editing ? "就餐记录已修改" : "就餐记录已保存") + (saved.estimate ? " · 含参考估算" : ""));
         break;
       }
       case "add-dish":

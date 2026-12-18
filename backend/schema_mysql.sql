@@ -162,3 +162,15 @@ CREATE TABLE IF NOT EXISTS manual_intake_records (
     INDEX idx_manual_intake_user_date (user_id, eaten_on, id),
     FOREIGN KEY (user_id) REFERENCES users(id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+
+-- Common-unit display and manual estimate provenance.
+CREATE TABLE IF NOT EXISTS catalog_intake_amounts (
+    record_id INT PRIMARY KEY,
+    quantity VARCHAR(24) NOT NULL,
+    FOREIGN KEY (record_id) REFERENCES intake_records(id) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+CREATE TABLE IF NOT EXISTS manual_intake_estimates (
+    record_id INT PRIMARY KEY,
+    metadata TEXT NOT NULL,
+    FOREIGN KEY (record_id) REFERENCES manual_intake_records(id) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;

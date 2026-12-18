@@ -25,6 +25,7 @@ from .config import Settings
 from .concurrency import PlanningJobs, ServiceBusy
 from .documents import LocalDocuments, MongoDocuments
 from .intent_client import DeepSeekIntentClient
+from .intake_estimate import estimate_record
 from .mysql import MySQLStore
 from .models import DishInput, Login, Meal, PlanRequest, Profile, Record, ActualRecord, NewUser, UserEnabled, ResetPassword
 from .nutrition import calculate_targets
@@ -65,6 +66,7 @@ def dashboard_stats(store, user_id, end, days):
     return {
         "days": grid, "recorded_days": len({row["eaten_on"] for row in rows}),
         "records": sum(row["entries"] for row in rows),
+        "estimated_records": sum(row.get("estimated", 0) for row in rows),
         "totals": {key: round(sum(row[key] for row in rows), 1) for key in NUTRIENTS},
         "unknown": {key: sum(row.get("unknown", {}).get(key, 0) for row in rows) for key in NUTRIENTS},
     }
@@ -229,6 +231,10 @@ def create_app(data_dir=None, settings=None):
             raise HTTPException(401, "账号或密码不正确。")
         return {"token": token, "user": store.user(token)}
 
+    @app.post("/api/auth/register", status_code=201)
+    def register(payload: NewUser):
+        return {"id": store.create_user(payload.model_dump())}
+
     @app.post("/api/auth/logout", status_code=204)
     def logout(active=Depends(session)):
         store.logout(active[1])
@@ -348,11 +354,17 @@ def create_app(data_dir=None, settings=None):
 
     @app.post("/api/records/actual", status_code=201)
     def create_actual_record(payload: ActualRecord, user=Depends(member)):
-        return store.save_actual_record(user["id"], payload.model_dump())
+        if payload.eaten_on > date.today():
+            raise Invalid("不能记录未来的就餐日期。")
+        return store.save_actual_record(user["id"], estimate_record(payload.model_dump(), store, app.state.intent_client))
 
     @app.put("/api/records/{record_id}")
     def update_record(record_id: ID, payload: ActualRecord, source: Literal["catalog", "manual"] = "catalog", user=Depends(member)):
-        result = store.save_actual_record(user["id"], payload.model_dump(), source, record_id)
+        if payload.eaten_on > date.today():
+            raise Invalid("不能记录未来的就餐日期。")
+        if not store.owns_record(user["id"], record_id, source):
+            raise HTTPException(404, "记录不存在。")
+        result = store.save_actual_record(user["id"], estimate_record(payload.model_dump(), store, app.state.intent_client), source, record_id)
         if result is None:
             raise HTTPException(404, "记录不存在。")
         return result

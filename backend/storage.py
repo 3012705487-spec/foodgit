@@ -7,6 +7,7 @@ import sqlite3
 import time
 from pathlib import Path
 
+from .intake_estimate import QUANTITIES, FIELDS
 from .seed import DISHES, INGREDIENTS
 from .seed_catalog import DISHES as CATALOG_DISHES
 from .seed_expansion import DISHES as ADDITIONAL_DISHES
@@ -332,20 +333,29 @@ class Store:
                 """SELECT * FROM (
                    SELECT r.id, r.dish_id, r.dish_name, r.eaten_on, r.meal, r.portions,
                           COALESCE(w.grams, n.grams * r.portions) AS grams, r.kcal, r.protein, r.carbs, r.fat,
-                          'catalog' AS record_source, 'catalog' AS record_kind, NULL AS amount_note
+                          'catalog' AS record_source, 'catalog' AS record_kind, NULL AS amount_note, a.quantity, NULL AS estimate_metadata
                    FROM intake_records r JOIN dish_nutrition n ON n.dish_id=r.dish_id
                    LEFT JOIN intake_record_weights w ON w.record_id=r.id
+                   LEFT JOIN catalog_intake_amounts a ON a.record_id=r.id
                    WHERE r.user_id=?
                    UNION ALL
-                   SELECT id, NULL, dish_name, eaten_on, meal, NULL, grams, kcal, protein, carbs, fat,
-                          'manual', record_kind, amount_note
-                   FROM manual_intake_records WHERE user_id=?
+                   SELECT m.id, NULL, m.dish_name, m.eaten_on, m.meal, NULL, m.grams, m.kcal, m.protein, m.carbs, m.fat,
+                          'manual', m.record_kind, m.amount_note, NULL, e.metadata
+                   FROM manual_intake_records m LEFT JOIN manual_intake_estimates e ON e.record_id=m.id WHERE m.user_id=?
                    ) AS actual_records ORDER BY eaten_on DESC, id DESC, record_source LIMIT ? OFFSET ?""",
                 (user_id, user_id, size, (page - 1) * size),
             )
-            return [dict(r) for r in rows], count
+            result = []
+            for row in rows:
+                item = dict(row)
+                meta = item.pop("estimate_metadata")
+                item["estimate"] = json.loads(meta) if meta else None
+                if item["quantity"] in QUANTITIES:
+                    item["amount_note"] = QUANTITIES[item["quantity"]][1]
+                result.append(item)
+            return result, count
 
-    def _insert_catalog_record(self, db, user_id, dish_id, name, eaten_on, meal, portions, grams, values, record_id=None):
+    def _insert_catalog_record(self, db, user_id, dish_id, name, eaten_on, meal, portions, grams, values, record_id=None, quantity=None):
         if record_id is None:
             cursor = db.execute("""INSERT INTO intake_records(user_id,dish_id,dish_name,eaten_on,meal,portions,kcal,protein,carbs,fat)
                                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
@@ -356,12 +366,16 @@ class Store:
                           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                        (record_id, user_id, dish_id, name, eaten_on, meal, portions, *values))
         db.execute("INSERT INTO intake_record_weights VALUES (?, ?)", (record_id, grams))
+        if quantity:
+            db.execute("INSERT INTO catalog_intake_amounts VALUES (?, ?)", (record_id, quantity))
         return record_id
 
     def log_meal(self, user_id, record):
         if record["eaten_on"] > date.today():
             raise Invalid("不能记录未来的就餐日期。")
         eaten_on = record["eaten_on"].isoformat()
+        quantity = record.get("quantity")
+        portions = QUANTITIES[quantity][0] if quantity else record["portions"]
         with self.connection() as db:
             self._lock_record_owner(db, user_id)
             self._meal_state(db, user_id, eaten_on, record["meal"])
@@ -375,7 +389,7 @@ class Store:
                              and m["dish_id"] == record["dish_id"]), None)
                 if dish is None:
                     raise Invalid("规划菜品与原方案不一致。")
-                scale = record["portions"] / dish["portions"]
+                scale = portions / dish["portions"]
                 values = [dish["nutrients"][n] * scale for n in NUTRIENTS]
                 grams = dish["grams"] * scale
                 name = dish["name"]
@@ -384,11 +398,11 @@ class Store:
                                      WHERE d.id=?""", (record["dish_id"],)).fetchone()
                 if not dish:
                     raise Invalid("菜品不存在。")
-                values = [dish[n] * record["portions"] for n in NUTRIENTS]
-                grams = dish["grams"] * record["portions"]
+                values = [dish[n] * portions for n in NUTRIENTS]
+                grams = dish["grams"] * portions
                 name = dish["name"]
             return self._insert_catalog_record(db, user_id, record["dish_id"], name, eaten_on,
-                                               record["meal"], record["portions"], grams, values)
+                                               record["meal"], portions, grams, values, quantity=quantity)
 
     def save_actual_record(self, user_id, record, old_source=None, old_id=None):
         """Create/edit actual intake; moving sources is one atomic transaction."""
@@ -408,17 +422,22 @@ class Store:
                            JOIN dish_nutrition n ON n.dish_id=r.dish_id WHERE r.id=? AND r.user_id=?""",
                         (old_id, user_id)).fetchone()
                 else:
-                    previous = db.execute("SELECT * FROM manual_intake_records WHERE id=? AND user_id=?",
+                    previous = db.execute("""SELECT m.*, e.metadata AS estimate_metadata FROM manual_intake_records m
+                                          LEFT JOIN manual_intake_estimates e ON e.record_id=m.id WHERE m.id=? AND m.user_id=?""",
                                           (old_id, user_id)).fetchone()
                 if previous is None:
                     return None
             self._meal_state(db, user_id, eaten_on, meal, skipped=kind == "skipped",
                              ignore=(old_source, old_id) if previous is not None else None)
+            estimate = record.get("_estimate")
             if kind == "catalog":
                 grams = record["grams"]
+                quantity = record.get("quantity")
                 # When only quantity changes, use the stored nutritional snapshot,
                 # not a recipe that an administrator may have modified since.
                 if previous is not None and old_source == "catalog" and previous["dish_id"] == record["dish_id"]:
+                    if quantity:
+                        grams = previous["grams"] / previous["portions"] * QUANTITIES[quantity][0]
                     ratio = grams / previous["grams"]
                     portions = previous["portions"] * ratio
                     values = [previous[n] * ratio for n in NUTRIENTS]
@@ -428,6 +447,8 @@ class Store:
                                          WHERE d.id=?""", (record["dish_id"],)).fetchone()
                     if not dish:
                         raise Invalid("菜品不存在。")
+                    if quantity:
+                        grams = dish["grams"] * QUANTITIES[quantity][0]
                     portions = grams / dish["grams"]
                     values = [dish[n] * portions for n in NUTRIENTS]
                     name = dish["name"]
@@ -435,6 +456,20 @@ class Store:
                 grams = 0 if kind == "skipped" else record["grams"]
                 name = "未进食" if kind == "skipped" else record["name"]
                 values = [0 if kind == "skipped" else record[n] for n in NUTRIENTS]
+                # Preserve provenance if an edit keeps an existing estimate.
+                # Edited fields become user input; newly estimated fields are marked.
+                if (kind == "custom" and previous is not None and old_source == "manual"
+                        and previous["estimate_metadata"] and previous["dish_name"] == name
+                        and previous["amount_note"] == record["amount_note"]):
+                    old_meta = json.loads(previous["estimate_metadata"])
+                    unchanged = [k for k in old_meta["fields"] if record[k] == previous[k]]
+                    if unchanged:
+                        if estimate:
+                            estimate["fields"] = list(dict.fromkeys(unchanged + estimate["fields"]))
+                            if old_meta["source"] != estimate["source"]:
+                                estimate["source"] = "混合参考"
+                        else:
+                            estimate = dict(old_meta, fields=unchanged)
             # Replace catalog entries through existing delete+insert triggers so
             # daily aggregates are corrected even when the date/meal changes.
             # Same-source corrections preserve the ID; cross-source corrections
@@ -444,7 +479,7 @@ class Store:
                 db.execute(f"DELETE FROM {self._record_table(old_source)} WHERE id=? AND user_id=?", (old_id, user_id))
             if kind == "catalog":
                 record_id = self._insert_catalog_record(db, user_id, record["dish_id"], name, eaten_on,
-                                                       meal, portions, grams, values, reuse)
+                                                       meal, portions, grams, values, reuse, quantity=quantity)
             else:
                 fields = (user_id, kind, name, eaten_on, meal, grams, record["amount_note"], *values)
                 if reuse is None:
@@ -456,7 +491,15 @@ class Store:
                         """INSERT INTO manual_intake_records(id,user_id,record_kind,dish_name,eaten_on,meal,grams,amount_note,kcal,protein,carbs,fat)
                            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""", (reuse, *fields))
                     record_id = reuse
-            return {"id": record_id, "record_source": source, "record_kind": kind}
+                if estimate and kind == "custom":
+                    db.execute("INSERT INTO manual_intake_estimates VALUES (?, ?)",
+                               (record_id, json.dumps(estimate, ensure_ascii=False)))
+            return {"id": record_id, "record_source": source, "record_kind": kind, "estimate": estimate}
+
+    def owns_record(self, user_id, record_id, source="catalog"):
+        table = self._record_table(source)
+        with self.connection() as db:
+            return db.execute(f"SELECT id FROM {table} WHERE user_id=? AND id=?", (user_id, record_id)).fetchone() is not None
 
     def delete_record(self, user_id, record_id, source="catalog"):
         table = self._record_table(source)
@@ -476,11 +519,13 @@ class Store:
             # One read snapshot across both record types. The catalog side is
             # maintained by existing triggers; manual rows are grouped here.
             rows = db.execute(
-                """SELECT eaten_on, meal, entries, kcal, protein, carbs, fat, 'catalog' AS record_kind
+                """SELECT eaten_on, meal, entries, kcal, protein, carbs, fat, 'catalog' AS record_kind, 0 AS estimated
                    FROM intake_daily_meals WHERE user_id=? AND eaten_on BETWEEN ? AND ?
                    UNION ALL
-                   SELECT eaten_on, meal, 1, kcal, protein, carbs, fat, record_kind
-                   FROM manual_intake_records WHERE user_id=? AND eaten_on BETWEEN ? AND ?""",
+                   SELECT m.eaten_on, m.meal, 1, m.kcal, m.protein, m.carbs, m.fat, m.record_kind,
+                          CASE WHEN e.record_id IS NULL THEN 0 ELSE 1 END
+                   FROM manual_intake_records m LEFT JOIN manual_intake_estimates e ON e.record_id=m.id
+                   WHERE m.user_id=? AND m.eaten_on BETWEEN ? AND ?""",
                 (user_id, start, end, user_id, start, end),
             )
             index = {}
@@ -489,6 +534,7 @@ class Store:
                 row = index.setdefault(key, {"eaten_on": key[0], "meal": key[1], "entries": 0,
                     **{n: 0 for n in NUTRIENTS}, "unknown": {n: 0 for n in NUTRIENTS}, "skipped": False})
                 row["entries"] += item["entries"]
+                row["estimated"] = row.get("estimated", 0) + item["estimated"]
                 row["skipped"] = row["skipped"] or item["record_kind"] == "skipped"
                 for n in NUTRIENTS:
                     if item[n] is None:

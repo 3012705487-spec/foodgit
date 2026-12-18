@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { planOutput, recordsView, actualRecordForm, loginView } from "../frontend/views.js";
+import { planOutput, recordsView, actualRecordForm, loginView, logForm, quantityFactor } from "../frontend/views.js";
 
 const nutrients = { kcal: 600, protein: 25, carbs: 70, fat: 20 };
 const meals = ["breakfast", "lunch", "dinner"].map(meal => ({
@@ -39,4 +39,20 @@ for (const marker of ["选择菜品库菜品","自定义餐食","整餐未进食
   assert.ok(form.includes(marker),marker);
 assert.ok(actualRecordForm([],record.eaten_on,null,"breakfast","skipped").includes('value="skipped" selected'));
 assert.ok(loginView().includes("登录工作台"));
+assert.ok(loginView().includes('href="#register"'));
+const signup = loginView(true);
+assert.ok(signup.includes('id="register"') && signup.includes("确认密码") && signup.includes('href="#login"'));
+assert.ok(!signup.includes('name="role"'));
+const dish = {id:1,meal:"lunch",name:"测试菜品",grams:300,kcal:400};
+const catalog = logForm(dish,record.eaten_on);
+for (const marker of ["半碗","两碗","按克数填写","data-quantity-preview","data-standard-kcal"])
+  assert.ok(catalog.includes(marker), marker);
+assert.ok(!catalog.includes("0.8碗"));
+assert.equal(quantityFactor("half:碗"),0.5);
+assert.equal(quantityFactor("two:碗"),2);
+const estimate = {...record,grams:150,kcal:250,estimate:{fields:["grams","kcal"],source:"本地参考",basis:"典型份量"}};
+const estimatedRows = recordsView({items:[estimate],total:1,page:1,size:8},{...stats,estimated_records:1},{items:[],total:0,page:1,size:8});
+assert.ok(estimatedRows.includes("约 150 g") && estimatedRows.includes("约 250 kcal"));
+assert.ok(estimatedRows.includes("本地参考估算") && estimatedRows.includes("汇总含参考估算值"));
+assert.ok(actualRecordForm([dish],record.eaten_on,estimate).includes('name="estimate_missing"'));
 console.log("Frontend rendering checks passed.");

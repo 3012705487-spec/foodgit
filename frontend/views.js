@@ -20,13 +20,21 @@ export const hero = (signedIn = true) => `<section class="hero"><div class="hero
     <p>结合你的营养目标、忌口和近期餐桌记录，给出一份能看懂、能记录的饮食方案。</p>
   </div><img src="/plate.svg" alt=""></section>`;
 
-export function loginView() {
-  return `${hero(false)}<section class="card login-area">
-    <h2>登录工作台</h2>
-    <form id="login"><div class="form-grid">
-      <label class="field">账号<input name="username" placeholder="请输入账号" autocomplete="username" maxlength="40" required></label>
-      <label class="field">密码<input name="password" type="password" autocomplete="current-password" maxlength="128" required></label>
-    </div>${error}<button class="button primary" type="submit">登录</button></form>
+export function loginView(register = false, username = "") {
+  return `<section class="auth-shell">
+    <div class="auth-art"><div class="auth-art-copy"><h1>好好吃饭，<br>从这一餐开始。</h1><p>规划每一餐，记录真实摄入。</p></div><img src="/plate.svg" alt=""></div>
+    <div class="auth-panel"><div class="auth-panel-inner">
+      <h2>${register ? "创建账号" : "登录工作台"}</h2>
+      <p class="caption">${register ? "注册后即可填写个人画像，开始饮食规划。" : "欢迎回来，继续你的饮食记录。"}</p>
+      <form id="${register ? "register" : "login"}" class="auth-form">
+        <label class="field">账号<input name="username" placeholder="请输入账号" value="${escape(username)}" autocomplete="username" maxlength="40" required></label>
+        ${register ? '<label class="field">称呼<input name="display_name" placeholder="请输入称呼" autocomplete="nickname" maxlength="48" required></label>' : ""}
+        <label class="field">密码<input name="password" type="password" placeholder="${register ? "至少 8 位字符" : "请输入密码"}" autocomplete="${register ? "new-password" : "current-password"}" ${register ? 'minlength="8"' : ""} maxlength="128" required></label>
+        ${register ? '<label class="field">确认密码<input name="confirm_password" type="password" autocomplete="new-password" placeholder="再次输入密码" minlength="8" maxlength="128" required></label>' : ""}
+        ${error}<button class="button primary auth-submit" type="submit">${register ? "注册并登录" : "登录"}</button>
+      </form>
+      <p class="auth-switch">${register ? '已有账号？ <a href="#login">返回登录</a>' : '还没有账号？ <a href="#register">立即注册</a>'}</p>
+    </div></div>
   </section>`;
 }
 
@@ -171,7 +179,8 @@ export function recordsView(records, stats, plans) {
   return `${head("饮食记录", "记录实际吃过的菜，了解近一周的摄入结构。", '<div class="actions"><a href="#catalog" class="button primary">从菜品库记一餐</a><button type="button" class="button" data-action="custom-record">自定义记餐</button></div>')}
   <div class="stack"><section class="card"><div class="sectionhead"><h2>近 7 天摄入汇总</h2>
     <span class="badge">${stats.recorded_days} 天有记录 · ${stats.records} 条记录</span></div>${metrics(stats.totals)}
-    ${unknown ? '<p class="caption">自定义记录中有未填写的营养数据，上方仅汇总已知数值，不代表完整实际摄入。</p>' : ""}
+    ${unknown ? '<p class="caption">自定义记录中有未知营养数据，上方仅汇总已知数值（含参考估算），不代表完整实际摄入。</p>' : ""}
+    ${stats.estimated_records ? '<p class="caption">汇总含参考估算值，可在就餐明细中修正。</p>' : ""}
     <div class="sectionhead" style="margin:18px 0 4px"><h3>日期 × 餐次</h3><span class="caption">格内为记录能量（kcal）</span></div>
     <div class="table-wrap"><table><thead><tr><th scope="col">日期</th>${Object.values(MEALS).map(m => `<th scope="col">${m}</th>`).join("")}
     <th scope="col">全天</th></tr></thead><tbody>
@@ -182,7 +191,7 @@ export function recordsView(records, stats, plans) {
   <section class="card"><h2 class="card-title">就餐明细</h2>${records.total ? `<div class="table-wrap"><table><thead>
     <tr><th>日期</th><th>餐次</th><th>菜品</th><th>食材用量</th><th>能量</th><th>操作</th></tr></thead><tbody>
     ${records.items.map((r) => `<tr><td>${r.eaten_on}</td><td>${MEALS[r.meal]}</td><td>${escape(r.dish_name)}${r.record_kind === "custom" ? '<p class="caption">自定义</p>' : ""}</td>
-      <td>${r.record_kind === "skipped" ? "—" : r.grams == null ? escape(r.amount_note || "未填写") : num(r.grams) + " g" + (r.amount_note ? " · " + escape(r.amount_note) : "")}</td><td>${r.kcal == null ? "未知" : num(r.kcal) + " kcal"}</td>
+      <td>${r.record_kind === "skipped" ? "—" : r.grams == null ? escape(r.amount_note || "未填写") : (r.amount_note ? escape(r.amount_note) + " · " : "") + (r.quantity || r.estimate?.fields?.includes("grams") ? "约 " : "") + num(r.grams) + " g"}</td><td>${r.kcal == null ? "未知" : (r.quantity || r.estimate?.fields?.includes("kcal") ? "约 " : "") + num(r.kcal) + " kcal"}${r.estimate ? `<p class="caption" title="${escape(r.estimate.basis)}">${escape(r.estimate.source)}估算</p>` : ""}</td>
       <td><button class="button plain" data-action="edit-record" data-id="${r.id}" data-source="${r.record_source || "catalog"}">修改</button>
         <button class="button plain danger" data-action="delete-record" data-id="${r.id}" data-source="${r.record_source || "catalog"}" data-value="${escape(r.dish_name)}">删除</button></td></tr>`).join("")}
     </tbody></table></div>${pages(records, "records")}` : empty("还没有就餐记录", "从已生成的饮食方案或菜品库记下实际吃过的一餐。")}</section>
@@ -194,14 +203,28 @@ export function recordsView(records, stats, plans) {
     </tbody></table></div>${pages(plans, "plans")}` : empty("还没有生成的方案", "生成的饮食规划会自动保存。")}</section></div>`;
 }
 
+export const COUNTS = {half:[0.5,"半"], one:[1,"一"], two:[2,"两"], three:[3,"三"], four:[4,"四"], five:[5,"五"]};
+const QUANTITY_UNITS = ["份","碗","盘","个","杯","块"];
+export const quantityFactor = value => COUNTS[value.split(":")[0]]?.[0] ?? null;
+function quantitySelect(current = "grams") {
+  return `<label class="field">实际用量<select name="quantity">
+    <option value="grams" ${current === "grams" ? "selected" : ""}>按克数填写</option>
+    ${QUANTITY_UNITS.map(unit => `<optgroup label="${unit}">${Object.entries(COUNTS).map(([key, [,text]]) =>
+      `<option value="${key}:${unit}" ${current === key + ":" + unit ? "selected" : ""}>${text}${unit}</option>`).join("")}</optgroup>`).join("")}
+  </select></label>`;
+}
+
 export function logForm(dish, today, planId = "") {
   const plannedPortions = dish.portions ?? 1;
   const standardGrams = dish.standard_grams ?? dish.grams / plannedPortions;
-  return `<form id="record" data-plan-id="${escape(planId)}" data-plan-meal="${dish.meal}" data-id="${dish.dish_id ?? dish.id}" data-standard-grams="${standardGrams}" data-planned-grams="${dish.grams}" data-planned-portions="${plannedPortions}"><p>${escape(dish.name)}</p>
+  const standardKcal = (dish.nutrients?.kcal ?? dish.kcal ?? 0) / plannedPortions;
+  return `<form id="record" data-plan-id="${escape(planId)}" data-plan-meal="${dish.meal}" data-id="${dish.dish_id ?? dish.id}" data-standard-grams="${standardGrams}" data-standard-kcal="${standardKcal}" data-planned-grams="${dish.grams}" data-planned-portions="${plannedPortions}"><p>${escape(dish.name)}</p>
     <div class="form-grid"><label class="field">就餐日期<input name="eaten_on" type="date" value="${today}" max="${today}" required></label>
     <label class="field">餐次<select name="meal">${options(MEALS, dish.meal)}</select></label></div>
-    <label class="field">实际食材用量（g）<input name="grams" type="number" min="0.1" max="${standardGrams * 5}" step="any" value="${dish.grams}" required></label>
-    <p class="caption">按这道菜的配方比例估算实际摄入营养。</p>
+    ${quantitySelect(planId ? "grams" : "one:份")}
+    <label class="field" data-grams-field>实际食材用量（g）<input name="grams" type="number" min="0.1" max="${standardGrams * 5}" step="any" value="${dish.grams}" required></label>
+    <p class="caption" data-quantity-preview></p>
+    <p class="caption">常用单位按这道菜的标准配方换算；一碗、一盘或一份均以本菜品的一份为参考，可按实际克数修正。</p>
     ${error}<button class="button primary" type="submit">保存记录</button></form>`;
 }
 
@@ -210,25 +233,30 @@ export function actualRecordForm(catalog, today, record = null, preferredMeal = 
   const existingCatalog = kind === "catalog" && record;
   const selectedId = existingCatalog ? record.dish_id : "";
   const manual = kind === "custom" && record;
-  return `<form id="actual-record" data-id="${record?.id ?? ""}" data-source="${record?.record_source ?? "catalog"}">
+  return `<form id="actual-record" data-id="${record?.id ?? ""}" data-source="${record?.record_source ?? "catalog"}" data-old-dish="${existingCatalog ? record.dish_id : ""}" data-old-base-grams="${existingCatalog ? record.grams / (record.portions || 1) : ""}" data-old-base-kcal="${existingCatalog ? record.kcal / (record.portions || 1) : ""}" data-estimated="${escape((manual ? record.estimate?.fields || [] : []).join(","))}">
     <div class="form-grid"><label class="field">就餐日期<input name="eaten_on" type="date" value="${escape(record?.eaten_on ?? today)}" max="${today}" required></label>
     <label class="field">餐次<select name="meal">${options(MEALS, record?.meal ?? preferredMeal)}</select></label></div>
     <label class="field">实际就餐情况<select name="kind">${options({catalog:"选择菜品库菜品",custom:"自定义餐食",skipped:"整餐未进食"},kind)}</select></label>
     <div class="stack" data-record-kind="catalog" ${kind !== "catalog" ? "hidden" : ""}>
       <label class="field">实际吃的菜品<select name="dish_id" required>
         <option value="">请选择菜品</option>
-        ${catalog.map(d => `<option value="${d.id}" data-grams="${d.grams}" ${String(selectedId) === String(d.id) ? "selected" : ""}>${escape(MEALS[d.meal] + " · " + d.name)}</option>`).join("")}
+        ${catalog.map(d => `<option value="${d.id}" data-grams="${d.grams}" data-kcal="${d.kcal ?? 0}" ${String(selectedId) === String(d.id) ? "selected" : ""}>${escape(MEALS[d.meal] + " · " + d.name)}</option>`).join("")}
       </select></label>
-      <label class="field">实际用量（g）<input type="number" name="catalog_grams" min="0.1" max="10000" step="any" value="${existingCatalog ? record.grams : ""}" required></label>
-      <p class="caption">按实际克数和菜品配方估算摄入营养。</p>
+      ${quantitySelect(existingCatalog ? record.quantity || "grams" : "one:份")}
+      <label class="field" data-grams-field>实际用量（g）<input type="number" name="catalog_grams" min="0.1" max="10000" step="any" value="${existingCatalog ? record.grams : ""}" required></label>
+      <p class="caption" data-quantity-preview></p>
+      <p class="caption">一碗、一盘或一份均按这道菜的标准配方换算；也可按克数填写。</p>
     </div>
     <div class="stack" data-record-kind="custom" ${kind !== "custom" ? "hidden" : ""}>
       <label class="field">实际吃了什么<textarea name="name" rows="2" maxlength="240" placeholder="例如：一碗米饭、番茄炒蛋、半碗汤" required>${manual ? escape(record.dish_name) : ""}</textarea></label>
       <label class="field">用量备注（选填）<input name="amount_note" maxlength="160" placeholder="例如：半碗、2 个、1 份" value="${manual ? escape(record.amount_note ?? "") : ""}"></label>
       <label class="field">总重量（g，选填）<input type="number" name="custom_grams" min="0.1" max="10000" step="any" value="${manual ? record.grams ?? "" : ""}"></label>
+      <label class="choice"><input name="estimate_missing" type="checkbox" checked>保存时估算未填写的重量和营养</label>
+      <p class="caption">优先使用本地参考，无法识别时使用已配置的在线模型；数值均可后续修正。</p>
+      ${manual && record.estimate ? `<p class="caption">原记录包含估算：${escape(record.estimate.basis)}</p>` : ""}
       <details><summary>填写已知的营养数据（选填）</summary><div class="form-grid">
         ${Object.entries(NUTRIENTS).map(([key,[label,unit]]) => `<label class="field">${label}（${unit}）<input type="number" name="${key}" min="0" max="${key === "kcal" ? 100000 : 10000}" step="any" value="${manual ? record[key] ?? "" : ""}"></label>`).join("")}
-        </div><p class="caption">不知道可留空，系统不会编造营养数值。</p></details>
+        </div><p class="caption">明确填写的数值优先；无法合理估计的项目仍保留未知。</p></details>
     </div>
     <div data-record-kind="skipped" ${kind !== "skipped" ? "hidden" : ""}><p class="caption">记录所选日期和餐次实际没有进食，不会记录任何菜品或摄入量。</p></div>
     ${error}<button class="button primary" type="submit">${record ? "保存修改" : "保存记录"}</button></form>`;

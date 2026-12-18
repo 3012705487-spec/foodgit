@@ -164,3 +164,13 @@ CREATE TABLE IF NOT EXISTS manual_intake_records (
     fat REAL
 );
 CREATE INDEX IF NOT EXISTS idx_manual_intake_user_date ON manual_intake_records(user_id, eaten_on DESC, id DESC);
+
+-- Common-unit display and manual estimate provenance, kept with the original records.
+CREATE TABLE IF NOT EXISTS catalog_intake_amounts (
+    record_id INTEGER PRIMARY KEY REFERENCES intake_records(id) ON DELETE CASCADE,
+    quantity TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS manual_intake_estimates (
+    record_id INTEGER PRIMARY KEY REFERENCES manual_intake_records(id) ON DELETE CASCADE,
+    metadata TEXT NOT NULL
+);
