@@ -21,7 +21,7 @@ from backend.plan_service import PlanService
 from backend.seed import DISHES, INGREDIENTS
 from backend.seed_expansion import DISHES as ADDITIONAL_DISHES
 from backend.seed_catalog import DISHES as CATALOG_DISHES
-from backend.storage import Store
+from backend.storage import Store, password_hash
 
 
 def model_reply(*clauses):
@@ -284,6 +284,39 @@ class FoodFlows(unittest.TestCase):
         with Image.open(BytesIO(photo.content)) as image:
             self.assertEqual(image.format, "JPEG")
             self.assertEqual(image.size, (720, 463))
+
+
+class AdminUpgrade(unittest.TestCase):
+    def test_split_legacy_admin_preserves_members_and_does_not_promote_namesakes(self):
+        with TemporaryDirectory() as folder:
+            store = Store(Path(folder) / "food.sqlite3")
+            with store.connection() as db:
+                db.execute("""CREATE TABLE users (
+                    id INTEGER PRIMARY KEY, username TEXT NOT NULL UNIQUE, password_hash TEXT NOT NULL,
+                    role TEXT NOT NULL CHECK (role IN ('member', 'admin')))""")
+                schema = Path(__file__).resolve().parents[1] / "backend" / "schema.sql"
+                db.executescript(schema.read_text(encoding="utf-8"))
+                db.executemany("INSERT INTO users VALUES (?, ?, ?, ?)", [
+                    (1, "user_admin", password_hash("member-pass"), "member"),
+                    (2, "admin", password_hash("previous-pass"), "admin"),
+                    (3, "inactive", password_hash("inactive-pass"), "member"),
+                ])
+                db.execute("INSERT INTO profiles VALUES (1, '已有用户', 26, 'female', 165, 61, 'light', 'maintain', '清淡')")
+                db.execute("INSERT INTO disabled_users VALUES (3)")
+                db.execute("""INSERT INTO manual_intake_records(user_id,record_kind,dish_name,eaten_on,meal)
+                              VALUES (1,'custom','原记录','2026-12-10','lunch')""")
+            old_admin = store.login("admin", "previous-pass")
+            member = store.login("user_admin", "member-pass")
+            store.initialize()
+            store.initialize()
+            self.assertIsNone(store.user(old_admin))
+            self.assertEqual(store.user(member)["role"], "member")
+            self.assertEqual(store.profile(1)["display_name"], "已有用户")
+            self.assertEqual(store.records(1, 1, 10)[0][0]["dish_name"], "原记录")
+            self.assertIsNone(store.login("inactive", "inactive-pass"))
+            self.assertEqual(store.user(store.login("admin", "previous-pass"))["role"], "dish_admin")
+            self.assertEqual(store.user(store.login("user_admin_2", "previous-pass"))["role"], "user_admin")
+            self.assertEqual(store.users()[1], 4)
 
 
 class CatalogUpgrade(unittest.TestCase):

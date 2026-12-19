@@ -31,6 +31,11 @@ def migrate(source, plan_root, target, legacy_mongo=None):
     if legacy_mongo is not None:
         plans.extend(legacy_mongo.find({}, {"_id": 0}))
     plans_by_id = {plan["id"]: plan for plan in plans}
+    split_admins = False
+    for user in rows_by_table["users"]:
+        if user["role"] == "admin":
+            user["role"] = "dish_admin"
+            split_admins = True
     target.initialize(seed=False)
     with target.connection() as db:
         # Refuse to merge two independently edited catalogs that may share IDs.
@@ -44,6 +49,8 @@ def migrate(source, plan_root, target, legacy_mongo=None):
                 placeholders = ",".join("?" for _ in columns)
                 db.executemany(f"INSERT INTO {table} ({fields}) VALUES ({placeholders})",
                                [tuple(row[name] for name in columns) for row in rows])
+        if split_admins:
+            target.finish_admin_split(db)
         target.upgrade(db)
         # Trigger updates rebuild daily statistics while records are imported.
         for plan in plans_by_id.values():

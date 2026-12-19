@@ -27,7 +27,8 @@ from .documents import LocalDocuments, MongoDocuments
 from .intent_client import DeepSeekIntentClient
 from .intake_estimate import estimate_record
 from .mysql import MySQLStore
-from .models import DishInput, Login, Meal, PlanRequest, Profile, Record, ActualRecord, NewUser, UserEnabled, ResetPassword
+from .models import (ActualRecord, DishInput, Login, Meal, NewUser, PlanRequest, Profile,
+                     Record, ResetPassword, UserEnabled, UserRole)
 from .nutrition import calculate_targets
 from .plan_service import PlanService
 from .storage import MEALS, NUTRIENTS, Invalid, Store
@@ -168,9 +169,19 @@ def create_app(data_dir=None, settings=None):
             raise HTTPException(403, "此功能仅普通用户可以使用。")
         return user
 
-    def admin(user=Depends(authenticated)):
-        if user["role"] != "admin":
-            raise HTTPException(403, "此功能仅管理员可以使用。")
+    def catalog_reader(user=Depends(authenticated)):
+        if user["role"] not in ("member", "dish_admin"):
+            raise HTTPException(403, "仅普通用户和菜品管理员可以查看菜品库。")
+        return user
+
+    def dish_admin(user=Depends(authenticated)):
+        if user["role"] != "dish_admin":
+            raise HTTPException(403, "此功能仅菜品管理员可以使用。")
+        return user
+
+    def user_admin(user=Depends(authenticated)):
+        if user["role"] != "user_admin":
+            raise HTTPException(403, "此功能仅用户管理员可以使用。")
         return user
 
     @app.exception_handler(ServiceBusy)
@@ -227,9 +238,10 @@ def create_app(data_dir=None, settings=None):
     @app.post("/api/auth/login")
     def login(payload: Login):
         token = store.login(payload.username, payload.password)
-        if not token:
+        user = store.user(token) if token else None
+        if not user:
             raise HTTPException(401, "账号或密码不正确。")
-        return {"token": token, "user": store.user(token)}
+        return {"token": token, "user": user}
 
     @app.post("/api/auth/register", status_code=201)
     def register(payload: NewUser):
@@ -257,46 +269,51 @@ def create_app(data_dir=None, settings=None):
         return calculate_targets(store.profile(user["id"]))
 
     @app.get("/api/ingredients")
-    def ingredients(_user=Depends(authenticated)):
+    def ingredients(_user=Depends(catalog_reader)):
         return store.ingredients()
 
     @app.get("/api/dishes")
-    def dishes(_user=Depends(authenticated), meal: Meal | None = None, q: str = Query("", max_length=48),
+    def dishes(_user=Depends(catalog_reader), meal: Meal | None = None, q: str = Query("", max_length=48),
                page: PAGE = 1, size: SIZE = 8):
         rows, total = store.dishes(meal, q.strip(), page, size)
         return paginated(rows, total, page, size)
 
     @app.post("/api/dishes", status_code=201)
-    def add_dish(payload: DishInput, _admin=Depends(admin)):
+    def add_dish(payload: DishInput, _admin=Depends(dish_admin)):
         return {"id": store.create_dish(payload.model_dump())}
 
     @app.put("/api/dishes/{dish_id}")
-    def edit_dish(dish_id: ID, payload: DishInput, _admin=Depends(admin)):
+    def edit_dish(dish_id: ID, payload: DishInput, _admin=Depends(dish_admin)):
         if not store.update_dish(dish_id, payload.model_dump()):
             raise HTTPException(404, "菜品不存在。")
         return {"id": dish_id}
 
     @app.get("/api/users")
-    def users(_admin=Depends(admin), q: str = Query("", max_length=48), page: PAGE = 1, size: SIZE = 20):
+    def users(_admin=Depends(user_admin), q: str = Query("", max_length=48), page: PAGE = 1, size: SIZE = 20):
         rows, total = store.users(q.strip(), page, size)
         return paginated(rows, total, page, size)
 
     @app.post("/api/users", status_code=201)
-    def add_user(payload: NewUser, _admin=Depends(admin)):
+    def add_user(payload: NewUser, _admin=Depends(user_admin)):
         return {"id": store.create_user(payload.model_dump())}
 
+    @app.put("/api/users/{user_id}/role", status_code=204)
+    def change_role(user_id: ID, payload: UserRole, actor=Depends(user_admin)):
+        if not store.set_user_role(actor["id"], user_id, payload.role):
+            raise HTTPException(404, "用户不存在。")
+
     @app.put("/api/users/{user_id}/enabled", status_code=204)
-    def enable_user(user_id: ID, payload: UserEnabled, _admin=Depends(admin)):
-        if not store.set_user_enabled(user_id, payload.enabled):
+    def enable_user(user_id: ID, payload: UserEnabled, actor=Depends(user_admin)):
+        if not store.set_user_enabled(actor["id"], user_id, payload.enabled):
             raise HTTPException(404, "用户不存在。")
 
     @app.put("/api/users/{user_id}/password", status_code=204)
-    def reset_password(user_id: ID, payload: ResetPassword, _admin=Depends(admin)):
-        if not store.reset_user_password(user_id, payload.password):
+    def reset_password(user_id: ID, payload: ResetPassword, actor=Depends(user_admin)):
+        if not store.reset_user_password(actor["id"], user_id, payload.password):
             raise HTTPException(404, "用户不存在。")
 
     @app.put("/api/dishes/{dish_id}/image")
-    async def upload_image(dish_id: ID, request: Request, _admin=Depends(admin)):
+    async def upload_image(dish_id: ID, request: Request, _admin=Depends(dish_admin)):
         data = bytearray()
         async for chunk in request.stream():
             if len(data) + len(chunk) > MAX_UPLOAD:

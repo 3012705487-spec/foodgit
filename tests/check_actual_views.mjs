@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { planOutput, recordsView, actualRecordForm, loginView, logForm, quantityFactor } from "../frontend/views.js";
+import { planOutput, recordsView, actualRecordForm, loginView, logForm, quantityFactor,
+  catalogView, usersView, roleForm } from "../frontend/views.js";
 
 const nutrients = { kcal: 600, protein: 25, carbs: 70, fat: 20 };
 const meals = ["breakfast", "lunch", "dinner"].map(meal => ({
@@ -30,6 +31,7 @@ const stats = {recorded_days:1, records:2, totals:{kcal:0,protein:0,carbs:0,fat:
   days:[{date:record.eaten_on, meals:{breakfast:{...zero,entries:1,skipped:true},
     lunch:{...zero,entries:1,unknown:{kcal:1}},dinner:zero},total:zero}]};
 const rows = recordsView({items:[record,skipped],total:2,page:1,size:8},stats,{items:[],total:0,page:1,size:8});
+assert.ok(rows.includes("<th>食用量</th>"), "就餐明细应显示食用量");
 for (const marker of ["从菜品库记一餐", "自定义记餐", "修改", "未进食", "未知", "上方仅汇总已知数值", "半碗",
                        'data-source="manual"', "&lt;script&gt;"])
   assert.ok(rows.includes(marker),marker);
@@ -55,4 +57,28 @@ const estimatedRows = recordsView({items:[estimate],total:1,page:1,size:8},{...s
 assert.ok(estimatedRows.includes("约 150 g") && estimatedRows.includes("约 250 kcal"));
 assert.ok(estimatedRows.includes("本地参考估算") && estimatedRows.includes("汇总含参考估算值"));
 assert.ok(actualRecordForm([dish],record.eaten_on,estimate).includes('name="estimate_missing"'));
+const dishes = { items: [{...dish, ingredients: []}], total: 1, page: 1, size: 6 };
+const management = catalogView({user: {role: "dish_admin"}, filter: {}}, dishes);
+const browsing = catalogView({user: {role: "member"}, filter: {}}, dishes);
+for (const action of ["create-dish", "edit-dish", "image"]) {
+  assert.ok(management.includes(`data-action="${action}"`));
+  assert.ok(!browsing.includes(`data-action="${action}"`));
+}
+assert.ok(!management.includes("记录这道菜") && browsing.includes("记录这道菜"));
+const roles = {member: "普通用户", dish_admin: "菜品管理员", user_admin: "用户管理员"};
+const current = {id: 1, role: "user_admin", username: "manager", enabled: true};
+const list = user => usersView({user: current}, {items: [user], total: 1, page: 1, size: 20});
+assert.ok(!list(current).includes('data-action="set-role"'));
+assert.ok(!list(current).includes('data-action="set-enabled"'));
+for (const [role, label] of Object.entries(roles)) {
+  const user = {id: 2, username: "<other>", role, enabled: true};
+  const html = list(user);
+  assert.ok(html.includes(label) && html.includes("&lt;other&gt;"));
+  for (const action of ["set-role", "reset-password", "set-enabled"])
+    assert.ok(html.includes(`data-action="${action}"`));
+  const editor = roleForm(user);
+  assert.ok(editor.includes("&lt;other&gt;") && !editor.includes("<other>"));
+  for (const candidate of Object.keys(roles))
+    assert.equal(editor.includes(`value="${candidate}"`), candidate !== role);
+}
 console.log("Frontend rendering checks passed.");

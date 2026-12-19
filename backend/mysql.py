@@ -72,6 +72,18 @@ class MySQLStore(Store):
                     db.close()
                 raise
 
+    def _upgrade_mysql_roles(self, db):
+        column = db.execute("SHOW COLUMNS FROM users LIKE 'role'").fetchone()
+        if "'admin'" not in column["Type"]:
+            return
+        # MySQL commits DDL implicitly. Retain the old value until existing
+        # rows have been converted so interrupted upgrades can be resumed.
+        if "'dish_admin'" not in column["Type"]:
+            db.execute("ALTER TABLE users MODIFY role ENUM('member','admin','dish_admin','user_admin') NOT NULL")
+        db.execute("UPDATE users SET role='dish_admin' WHERE role='admin'")
+        self.finish_admin_split(db)
+        db.execute("ALTER TABLE users MODIFY role ENUM('member','dish_admin','user_admin') NOT NULL")
+
     def initialize(self, seed=True):
         with self.connection() as db:
             # Serialize initialization across application processes.
@@ -96,6 +108,7 @@ class MySQLStore(Store):
                     name = statement.split()[2]
                     if name not in existing:
                         db.execute(statement)
+                self._upgrade_mysql_roles(db)
                 self.upgrade(db)
                 if seed:
                     self.seed(db)

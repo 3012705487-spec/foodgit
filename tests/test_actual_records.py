@@ -22,7 +22,7 @@ class ActualMeals(unittest.TestCase):
             self.folder, settings=Settings(sql_backend="sqlite", mongo_uri=None, deepseek_api_key="")
         )))
         self.member = self.login("demo", "food-demo")
-        self.admin = self.login("admin", "food-demo")
+        self.admin = self.login("user_admin", "food-demo")
         self.today = date.today().isoformat()
         self.yesterday = (date.today() - timedelta(days=1)).isoformat()
         self.store = self.client.app.state.store

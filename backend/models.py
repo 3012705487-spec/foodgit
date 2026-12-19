@@ -98,6 +98,10 @@ class UserEnabled(Input):
     enabled: bool
 
 
+class UserRole(Input):
+    role: Literal["member", "dish_admin", "user_admin"]
+
+
 class ResetPassword(Input):
     password: str = Field(min_length=8, max_length=128)
 

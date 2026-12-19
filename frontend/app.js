@@ -1,7 +1,12 @@
-import { $, escape, loginView, plannerView, planOutput, catalogView, profileView, recordsView, logForm, actualRecordForm, dishForm, recipeRow, usersView, quantityFactor, num } from "./views.js";
+import { $, escape, loginView, plannerView, planOutput, catalogView, profileView, recordsView, logForm, actualRecordForm, dishForm, recipeRow, usersView, roleForm, ROLES, quantityFactor, num } from "./views.js";
 
 const main = $("#content");
 const dialog = $("#dialog");
+const navigation = {
+  member: {planner: "饮食规划", catalog: "菜品库", records: "饮食记录", profile: "个人画像"},
+  dish_admin: {catalog: "菜品管理"},
+  user_admin: {users: "用户管理"},
+};
 const state = {
   user: null, token: sessionStorage.getItem("shixu-token"),
   pages: { catalog: 1, records: 1, plans: 1, users: 1 }, userFilter: "",
@@ -43,7 +48,7 @@ async function api(path, {method = "GET", data} = {}) {
 
 function route() {
   const page = location.hash.slice(1);
-  const allowed = state.user?.role === "admin" ? ["catalog", "users"] : ["planner", "catalog", "records", "profile"];
+  const allowed = Object.keys(navigation[state.user.role]);
   return allowed.includes(page) ? page : allowed[0];
 }
 
@@ -65,8 +70,8 @@ function showLogin() {
 
 function renderTop(page) {
   $("#navigation").hidden = false;
-  const admin = state.user.role === "admin";
-  const links = admin ? {catalog: "菜品管理", users: "用户管理"} : {planner: "饮食规划", catalog: "菜品库", records: "饮食记录", profile: "个人画像"};
+  const links = navigation[state.user.role];
+  $(".brand").href = "#" + Object.keys(links)[0];
   $("#navigation").innerHTML = Object.entries(links).map(([id, label]) => `<a href="#${id}">${label}</a>`).join("");
   [...$("#navigation").querySelectorAll("a")].forEach((a) => {
     if (a.hash === "#" + page) a.setAttribute("aria-current", "page");
@@ -74,7 +79,7 @@ function renderTop(page) {
   });
   const displayName = state.profile?.display_name || state.user.username;
   $("#account").innerHTML = `<span class="avatar" title="${escape(displayName)}">${escape(displayName[0])}</span>
-    ${state.user.role === "admin" ? '<span class="badge">管理员</span>' : ""}
+    ${state.user.role === "member" ? "" : `<span class="badge">${ROLES[state.user.role]}</span>`}
     <button class="button plain" data-action="logout">退出</button>`;
 }
 
@@ -83,6 +88,7 @@ async function loadProfile() {
 }
 
 async function initUser() {
+  if (state.user.role === "user_admin") return;
   const [, ingredients, health] = await Promise.all([state.user.role === "member" ? loadProfile() : Promise.resolve(), api("/ingredients"), api("/health")]);
   state.ingredients = ingredients;
   state.today = health.date;
@@ -106,6 +112,7 @@ async function render() {
   if (!state.user) { showLogin(); return; }
   const current = ++revision;
   const page = route();
+  if (location.hash !== "#" + page) history.replaceState(null, "", "#" + page);
   renderTop(page);
   main.innerHTML = '<p class="loading" role="status">正在读取数据…</p>';
   try {
@@ -363,9 +370,24 @@ document.addEventListener("submit", async (e) => {
         await api("/users", {method: "POST", data});
         dialog.close(); state.userFilter = data.username; state.pages.users = 1;
         await render(); notice("用户已创建"); break;
+      case "set-role":
+        await api("/users/" + form.dataset.id + "/role", {method: "PUT", data});
+        dialog.close();
+        await render();
+        notice(`角色已改为${ROLES[data.role]}，该用户需要重新登录`);
+        break;
       case "reset-password":
         await api("/users/" + form.dataset.id + "/password", {method: "PUT", data});
-        dialog.close(); await render(); notice("密码已重置，原登录会话已失效"); break;
+        dialog.close();
+        if (Number(form.dataset.id) === state.user.id) {
+          clearSession();
+          showLogin();
+          notice("密码已重置，请使用新密码登录");
+        } else {
+          await render();
+          notice("密码已重置，原登录会话已失效");
+        }
+        break;
       case "set-enabled":
         await api("/users/" + form.dataset.id + "/enabled", {method: "PUT", data: {enabled: form.dataset.enabled === "true"}});
         dialog.close(); await render(); notice("用户状态已更新"); break;
@@ -444,6 +466,9 @@ document.addEventListener("click", async (e) => {
         break;
       case "create-user":
         openDialog("新增普通用户", `<form id="create-user"><label class="field">账号<input name="username" maxlength="40" required></label><label class="field">称呼<input name="display_name" maxlength="48" required></label><label class="field">初始密码<input name="password" type="password" minlength="8" maxlength="128" autocomplete="new-password" required></label><p class="error" role="alert"></p><button type="submit" class="button primary">创建用户</button></form>`);
+        break;
+      case "set-role":
+        openDialog("修改角色", roleForm({id, username: value, role: button.dataset.role}));
         break;
       case "reset-password":
         openDialog("重置密码", `<form id="reset-password" data-id="${id}"><p>用户：${escape(value)}。重置后原登录会话将失效。</p><label class="field">新密码<input name="password" type="password" minlength="8" maxlength="128" autocomplete="new-password" required></label><p class="error" role="alert"></p><button type="submit" class="button primary">重置密码</button></form>`);

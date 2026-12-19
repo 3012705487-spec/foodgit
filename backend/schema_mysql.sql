@@ -2,7 +2,7 @@ CREATE TABLE IF NOT EXISTS users (
     id INT PRIMARY KEY AUTO_INCREMENT,
     username VARCHAR(40) NOT NULL UNIQUE,
     password_hash VARCHAR(180) NOT NULL,
-    role ENUM('member', 'admin') NOT NULL
+    role ENUM('member', 'dish_admin', 'user_admin') NOT NULL
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
 CREATE TABLE IF NOT EXISTS sessions (
     token_hash CHAR(64) PRIMARY KEY,

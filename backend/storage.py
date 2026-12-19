@@ -56,10 +56,54 @@ class Store:
         with self.connection() as db:
             db.execute("PRAGMA journal_mode = WAL")
             db.executescript(Path(__file__).with_name("schema.sql").read_text(encoding="utf-8"))
+            self._upgrade_sqlite_roles(db)
             db.execute("BEGIN IMMEDIATE")
             self.upgrade(db)
             if seed:
                 self.seed(db)
+
+    def _upgrade_sqlite_roles(self, db):
+        # SQLite needs a table rebuild to replace the role CHECK. Disable FK
+        # actions on this connection only so DROP does not cascade to profiles.
+        db.execute("PRAGMA foreign_keys = OFF")
+        db.execute("BEGIN IMMEDIATE")
+        schema = db.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='users'").fetchone()["sql"]
+        if "'admin'" in schema:
+            db.execute("""CREATE TABLE users_new (
+                id INTEGER PRIMARY KEY, username TEXT NOT NULL UNIQUE, password_hash TEXT NOT NULL,
+                role TEXT NOT NULL CHECK (role IN ('member', 'dish_admin', 'user_admin')))""")
+            db.execute("""INSERT INTO users_new (id, username, password_hash, role)
+                          SELECT id, username, password_hash,
+                                 CASE WHEN role='admin' THEN 'dish_admin' ELSE role END FROM users""")
+            db.execute("DROP TABLE users")
+            db.execute("ALTER TABLE users_new RENAME TO users")
+            self.finish_admin_split(db)
+            if db.execute("PRAGMA foreign_key_check").fetchone():
+                raise RuntimeError("账号升级后外键检查失败，已回滚。")
+        db.commit()
+        db.execute("PRAGMA foreign_keys = ON")
+
+    @staticmethod
+    def finish_admin_split(db):
+        # Only called during the legacy role migration, never on a normal restart.
+        db.execute("DELETE FROM sessions WHERE user_id IN (SELECT id FROM users WHERE role='dish_admin')")
+        if db.execute("SELECT 1 FROM users WHERE role='user_admin' LIMIT 1").fetchone():
+            return
+        original = db.execute("""SELECT u.id FROM users u LEFT JOIN disabled_users d ON d.user_id=u.id
+                                 WHERE u.role='dish_admin' AND d.user_id IS NULL ORDER BY u.id LIMIT 1""").fetchone()
+        if not original:
+            return
+        # Never elevate a registered member or introduce a known demo password.
+        username = "user_admin"
+        suffix = 2
+        while db.execute("SELECT 1 FROM users WHERE username=?", (username,)).fetchone():
+            username = f"user_admin_{suffix}"
+            suffix += 1
+        user_id = db.execute("""INSERT INTO users(username, password_hash, role)
+                                SELECT ?, password_hash, 'user_admin' FROM users WHERE id=?""",
+                             (username, original["id"])).lastrowid
+        db.execute("INSERT INTO profiles VALUES (?, '用户管理员', 26, 'female', 165, 61, 'light', 'maintain', '清淡')",
+                   (user_id,))
 
     def upgrade(self, db):
         # Existing records predate recipe editing. Snapshot their best available
@@ -106,7 +150,8 @@ class Store:
         if db.execute("SELECT 1 FROM users LIMIT 1").fetchone():
             return
         for username, role, name in [
-            ("demo", "member", "小禾"), ("admin", "admin", "菜库管理员"),
+            ("demo", "member", "小禾"), ("admin", "dish_admin", "菜品管理员"),
+            ("user_admin", "user_admin", "用户管理员"),
         ]:
             user_id = db.execute("INSERT INTO users(username, password_hash, role) VALUES (?, ?, ?)",
                                  (username, password_hash("food-demo"), role)).lastrowid
@@ -124,8 +169,12 @@ class Store:
             now = int(time.time())
             token = secrets.token_urlsafe(32)
             db.execute("DELETE FROM sessions WHERE expires <= ?", (now,))
-            db.execute("INSERT INTO sessions VALUES (?, ?, ?)", (token_hash(token), row["id"], now + 86400))
-            return token
+            # Do not issue a session if the account changed during password verification.
+            created = db.execute("""INSERT INTO sessions(token_hash, user_id, expires)
+                                    SELECT ?, u.id, ? FROM users u LEFT JOIN disabled_users d ON d.user_id=u.id
+                                    WHERE u.id=? AND u.password_hash=? AND u.role=? AND d.user_id IS NULL""",
+                                 (token_hash(token), now + 86400, row["id"], row["password_hash"], row["role"]))
+            return token if created.rowcount == 1 else None
 
     def user(self, token):
         with self.connection() as db:
@@ -165,30 +214,47 @@ class Store:
         except self.integrity_error as exc:
             raise Invalid("账号已存在。") from exc
 
-    def set_user_enabled(self, user_id, enabled):
+    def _managed_user(self, db, actor_id, user_id):
+        # Serialize changes to both accounts, including two admins attempting
+        # to disable or demote each other at the same time.
+        db.execute("UPDATE users SET role=role WHERE id IN (?, ?)", (actor_id, user_id))
+        actor = db.execute("""SELECT u.id FROM users u LEFT JOIN disabled_users d ON d.user_id=u.id
+                              WHERE u.id=? AND u.role='user_admin' AND d.user_id IS NULL""",
+                           (actor_id,)).fetchone()
+        if not actor:
+            raise Invalid("当前账号的权限已变更，请重新登录。")
+        return db.execute("SELECT role FROM users WHERE id=?", (user_id,)).fetchone()
+
+    def set_user_role(self, actor_id, user_id, role):
+        if actor_id == user_id:
+            raise Invalid("不能修改自己的角色。")
         with self.connection() as db:
-            row = db.execute("SELECT role FROM users WHERE id=?", (user_id,)).fetchone()
+            row = self._managed_user(db, actor_id, user_id)
             if not row:
                 return False
-            if row["role"] != "member":
-                raise Invalid("管理员账号不允许在普通用户管理中停用。")
-            # A no-op UPDATE locks the user row in MySQL and starts a write
-            # transaction in SQLite before status/session modifications.
-            db.execute("UPDATE users SET role=role WHERE id=?", (user_id,))
+            if row["role"] == role:
+                raise Invalid("请选择与当前角色不同的新角色。")
+            db.execute("UPDATE users SET role=? WHERE id=?", (role, user_id))
+            db.execute("DELETE FROM sessions WHERE user_id=?", (user_id,))
+            return True
+
+    def set_user_enabled(self, actor_id, user_id, enabled):
+        if actor_id == user_id and not enabled:
+            raise Invalid("不能停用自己的账号。")
+        with self.connection() as db:
+            if not self._managed_user(db, actor_id, user_id):
+                return False
             db.execute("DELETE FROM disabled_users WHERE user_id=?", (user_id,))
             if not enabled:
                 db.execute("INSERT INTO disabled_users VALUES (?)", (user_id,))
                 db.execute("DELETE FROM sessions WHERE user_id=?", (user_id,))
             return True
 
-    def reset_user_password(self, user_id, password):
+    def reset_user_password(self, actor_id, user_id, password):
         hashed = password_hash(password)
         with self.connection() as db:
-            row = db.execute("SELECT role FROM users WHERE id=?", (user_id,)).fetchone()
-            if not row:
+            if not self._managed_user(db, actor_id, user_id):
                 return False
-            if row["role"] != "member":
-                raise Invalid("不能在普通用户管理中重置管理员密码。")
             db.execute("UPDATE users SET password_hash=? WHERE id=?", (hashed, user_id))
             db.execute("DELETE FROM sessions WHERE user_id=?", (user_id,))
             return True

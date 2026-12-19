@@ -27,7 +27,7 @@ class Round5(unittest.TestCase):
         self.settings = Settings(sql_backend="sqlite", mongo_uri=None)
         self.client = self.enterContext(TestClient(create_app(self.folder, settings=self.settings)))
         self.member = self.login("demo", "food-demo")
-        self.admin = self.login("admin", "food-demo")
+        self.admin = self.login("user_admin", "food-demo")
         self.store = self.client.app.state.store
         self.foods = {i["name"]: i["id"] for i in self.store.ingredients()}
 
@@ -90,10 +90,24 @@ class Round5(unittest.TestCase):
         self.assertTrue(any(r["scope"] == "晚餐" and "少吃一点" in r["rule"] and r["status"] == "met" for r in plan["review"]))
 
     def test_admin_permission_and_user_management(self):
+        dish_admin = self.login("admin", "food-demo")
+        self.assertEqual(self.client.get("/api/me", headers=dish_admin).json()["role"], "dish_admin")
+        self.assertEqual(self.client.get("/api/me", headers=self.admin).json()["role"], "user_admin")
+        self.assertEqual(self.client.get("/api/users", headers=dish_admin).status_code, 403)
+        self.assertEqual(self.client.post("/api/users", headers=dish_admin, json={}).status_code, 403)
+        self.assertEqual(self.client.get("/api/records", headers=dish_admin).status_code, 403)
+        self.assertEqual(self.client.get("/api/dishes", headers=self.admin).status_code, 403)
+        self.assertEqual(self.client.get("/api/ingredients", headers=self.admin).status_code, 403)
+        self.assertEqual(self.client.post("/api/dishes", headers=self.admin, json={}).status_code, 403)
+        self.assertEqual(self.client.put("/api/dishes/1/image", headers=self.admin, content=b"").status_code, 403)
         for path in ("/profile", "/targets", "/plans", "/records", "/stats"):
             self.assertEqual(self.client.get("/api" + path, headers=self.admin).status_code, 403)
         self.assertEqual(self.client.post("/api/plans", headers=self.admin, json={}).status_code, 403)
         self.assertEqual(self.client.get("/api/users", headers=self.member).status_code, 403)
+        for role in ("user_admin", "dish_admin"):
+            data = {"username": "new-member", "password": "new-pass-123", "display_name": "同学", "role": role}
+            self.assertEqual(self.client.post("/api/auth/register", json=data).status_code, 422)
+            self.assertEqual(self.client.post("/api/users", headers=self.admin, json=data).status_code, 422)
         new = self.client.post("/api/users", headers=self.admin, json={"username": "new-member", "display_name": "同学", "password": "new-pass-123"})
         self.assertEqual(new.status_code, 201, new.text)
         uid = new.json()["id"]
@@ -108,7 +122,56 @@ class Round5(unittest.TestCase):
         self.assertEqual(self.client.put(f"/api/users/{uid}/password", headers=self.admin, json={"password":"changed-pass-123"}).status_code, 204)
         self.assertEqual(self.client.get("/api/me", headers=active).status_code, 401)
         self.login("new-member", "changed-pass-123")
-        self.assertEqual(self.client.put("/api/users/2/enabled", headers=self.admin, json={"enabled":False}).status_code, 422)
+        own_id = self.client.get("/api/me", headers=self.admin).json()["id"]
+        self.assertEqual(self.client.put(f"/api/users/{own_id}/enabled", headers=self.admin, json={"enabled":False}).status_code, 422)
+        self.assertEqual(self.client.put(f"/api/users/{own_id}/password", headers=self.admin,
+                                         json={"password": "my-new-password"}).status_code, 204)
+        self.assertEqual(self.client.get("/api/me", headers=self.admin).status_code, 401)
+        self.login("user_admin", "my-new-password")
+
+    def test_role_changes_require_fresh_login_and_preserve_member_data(self):
+        profile = self.client.get("/api/profile", headers=self.member).json()
+        uid = self.client.get("/api/me", headers=self.member).json()["id"]
+        url = f"/api/users/{uid}/role"
+        for auth in (self.member, self.login("admin", "food-demo")):
+            self.assertEqual(self.client.put(url, headers=auth, json={"role": "user_admin"}).status_code, 403)
+        own_id = self.client.get("/api/me", headers=self.admin).json()["id"]
+        self.assertEqual(self.client.put(f"/api/users/{own_id}/role", headers=self.admin,
+                                         json={"role": "member"}).status_code, 422)
+        for role in ("member", "admin", "other"):
+            self.assertEqual(self.client.put(url, headers=self.admin, json={"role": role}).status_code, 422)
+        auth = self.member
+        for role in ("dish_admin", "user_admin", "dish_admin", "member", "user_admin", "member"):
+            with self.subTest(role=role):
+                self.assertEqual(self.client.put(url, headers=self.admin, json={"role": role}).status_code, 204)
+                self.assertEqual(self.client.get("/api/me", headers=auth).status_code, 401)
+                auth = self.login("demo", "food-demo")
+                self.assertEqual(self.client.get("/api/me", headers=auth).json()["role"], role)
+                self.assertEqual(self.client.get("/api/users", headers=auth).status_code, 200 if role == "user_admin" else 403)
+                self.assertEqual(self.client.get("/api/profile", headers=auth).status_code, 200 if role == "member" else 403)
+        self.assertEqual(self.client.get("/api/profile", headers=auth).json(), profile)
+
+    def test_user_admin_can_reset_disable_and_enable_other_admins(self):
+        other = self.login("admin", "food-demo")
+        uid = self.client.get("/api/me", headers=other).json()["id"]
+        base = f"/api/users/{uid}"
+        for action, data in (("password", {"password": "changed-pass"}), ("enabled", {"enabled": False})):
+            self.assertEqual(self.client.put(f"{base}/{action}", headers=other, json=data).status_code, 403)
+        for role, password in (("dish_admin", "first-pass"), ("user_admin", "second-pass")):
+            with self.subTest(role=role):
+                if role == "user_admin":
+                    self.assertEqual(self.client.put(base + "/role", headers=self.admin, json={"role": role}).status_code, 204)
+                    other = self.login("admin", "first-pass")
+                self.assertEqual(self.client.put(base + "/password", headers=self.admin,
+                                                 json={"password": password}).status_code, 204)
+                self.assertEqual(self.client.get("/api/me", headers=other).status_code, 401)
+                other = self.login("admin", password)
+                self.assertEqual(self.client.put(base + "/enabled", headers=self.admin, json={"enabled": False}).status_code, 204)
+                self.assertEqual(self.client.get("/api/me", headers=other).status_code, 401)
+                self.assertEqual(self.client.post("/api/auth/login", json={"username": "admin", "password": password}).status_code, 401)
+                self.assertEqual(self.client.put(base + "/enabled", headers=self.admin, json={"enabled": True}).status_code, 204)
+                other = self.login("admin", password)
+                self.assertEqual(self.client.get("/api/me", headers=other).json()["role"], role)
 
     def test_delete_plan_is_owner_only_and_keeps_intake(self):
         plan = self.plan("三餐都想吃牛肉")
@@ -142,7 +205,8 @@ class Round5(unittest.TestCase):
                 "ingredients":[{"id":self.foods["燕麦"],"grams":80},{"id":self.foods["牛肉"],"grams":90}]}
         url = "/api/dishes/" + str(old["dish_id"])
         self.assertEqual(self.client.put(url, headers=self.member, json=edit).status_code, 403)
-        self.assertEqual(self.client.put(url, headers=self.admin, json=edit).status_code, 200)
+        self.assertEqual(self.client.put(url, headers=self.admin, json=edit).status_code, 403)
+        self.assertEqual(self.client.put(url, headers=self.login("admin", "food-demo"), json=edit).status_code, 200)
         self.assertEqual(self.client.get("/api/plans/"+plan["id"], headers=self.member).json(), plan)
         self.assertEqual(self.client.get("/api/records", headers=self.member).json()["items"][0], existing)
         self.assertEqual(self.client.post("/api/records", headers=self.member, json=payload).status_code, 201)

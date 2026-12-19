@@ -1,5 +1,6 @@
 export const $ = (selector, node = document) => node.querySelector(selector);
 export const MEALS = { breakfast: "早餐", lunch: "午餐", dinner: "晚餐" };
+export const ROLES = { member: "普通用户", dish_admin: "菜品管理员", user_admin: "用户管理员" };
 export const GOALS = { maintain: "维持体重", lose: "减脂", gain: "增重" };
 export const ACTIVITY = { low: "久坐", light: "轻度活动", moderate: "中度活动", high: "高活动量" };
 export const FLAVORS = { 清淡: "清淡", 家常: "家常", 微辣: "微辣" };
@@ -130,7 +131,7 @@ function pages(data, scope) {
 }
 
 export function catalogView(state, data) {
-  const admin = state.user.role === "admin";
+  const admin = state.user.role === "dish_admin";
   return `${head(admin ? "菜品管理" : "菜品库", "浏览不同餐次的菜品、食材配比与单份营养。", admin ?
     '<button class="button primary" data-action="create-dish">添加菜品</button>' : "")}
     <div class="stack"><section class="card"><form id="filter" class="filters">
@@ -189,7 +190,7 @@ export function recordsView(records, stats, plans) {
       ${mealEnergy(meal)}</span></td>`).join("")}<td>${num(day.total.kcal)}${Object.values(day.meals).some(m => m.unknown?.kcal) ? "＋未知" : ""}</td></tr>`).join("")}
     </tbody></table></div></section>
   <section class="card"><h2 class="card-title">就餐明细</h2>${records.total ? `<div class="table-wrap"><table><thead>
-    <tr><th>日期</th><th>餐次</th><th>菜品</th><th>食材用量</th><th>能量</th><th>操作</th></tr></thead><tbody>
+    <tr><th>日期</th><th>餐次</th><th>菜品</th><th>食用量</th><th>能量</th><th>操作</th></tr></thead><tbody>
     ${records.items.map((r) => `<tr><td>${r.eaten_on}</td><td>${MEALS[r.meal]}</td><td>${escape(r.dish_name)}${r.record_kind === "custom" ? '<p class="caption">自定义</p>' : ""}</td>
       <td>${r.record_kind === "skipped" ? "—" : r.grams == null ? escape(r.amount_note || "未填写") : (r.amount_note ? escape(r.amount_note) + " · " : "") + (r.quantity || r.estimate?.fields?.includes("grams") ? "约 " : "") + num(r.grams) + " g"}</td><td>${r.kcal == null ? "未知" : (r.quantity || r.estimate?.fields?.includes("kcal") ? "约 " : "") + num(r.kcal) + " kcal"}${r.estimate ? `<p class="caption" title="${escape(r.estimate.basis)}">${escape(r.estimate.source)}估算</p>` : ""}</td>
       <td><button class="button plain" data-action="edit-record" data-id="${r.id}" data-source="${r.record_source || "catalog"}">修改</button>
@@ -279,12 +280,34 @@ export function dishForm(ingredients, dish = null) {
     ${error}<button class="button primary" type="submit">保存菜品</button></form>`;
 }
 
+export function roleForm({id, username, role}) {
+  const choices = Object.fromEntries(Object.entries(ROLES).filter(([key]) => key !== role));
+  return `<form id="set-role" data-id="${id}">
+    <p>账号「${escape(username)}」当前为${ROLES[role]}。</p>
+    <label class="field">新角色<select name="role" required>
+      <option value="" disabled selected>请选择新角色</option>${options(choices)}
+    </select></label>
+    <p class="caption">修改后，该用户需要重新登录。已有的饮食记录和规划会保留。</p>
+    ${error}<button type="submit" class="button primary">确认修改</button></form>`;
+}
+
+function userRow(user, currentId) {
+  const {id, username, display_name, role, enabled} = user;
+  const self = id === currentId;
+  const target = `data-id="${id}" data-value="${escape(username)}"`;
+  return `<tr><td>${escape(username)} ${self ? '<span class="badge">当前账号</span>' : ""}</td>
+    <td>${escape(display_name ?? "")}</td><td>${ROLES[role]}</td><td>${enabled ? "正常" : "已停用"}</td>
+    <td><div class="actions">
+      ${self ? "" : `<button class="button" data-action="set-role" ${target} data-role="${role}">修改角色</button>`}
+      <button class="button" data-action="reset-password" ${target}>重置密码</button>
+      ${self ? "" : `<button class="button ${enabled ? "danger" : ""}" data-action="set-enabled" ${target} data-enabled="${!enabled}">${enabled ? "停用" : "启用"}</button>`}
+    </div></td></tr>`;
+}
+
 export function usersView(state, data) {
-  return `${head("用户管理", "创建普通用户、重置密码或停用账号。", '<button class="button primary" data-action="create-user">新增用户</button>')}
+  return `${head("用户管理", "创建普通用户、修改角色、重置密码或启停账号。", '<button class="button primary" data-action="create-user">新增用户</button>')}
     <section class="card"><form id="user-filter" class="filters"><label class="field">搜索用户<input name="q" maxlength="48" value="${escape(state.userFilter)}" placeholder="账号或称呼"></label><button class="button primary" type="submit">搜索</button></form>
     ${data.items.length ? `<div class="table-wrap"><table><thead><tr><th>账号</th><th>称呼</th><th>角色</th><th>状态</th><th>操作</th></tr></thead><tbody>
-    ${data.items.map(u => `<tr><td>${escape(u.username)}</td><td>${escape(u.display_name ?? "")}</td><td>${u.role === "admin" ? "管理员" : "普通用户"}</td><td>${u.enabled ? "正常" : "已停用"}</td><td>
-    ${u.role === "member" ? `<button class="button" data-action="reset-password" data-id="${u.id}" data-value="${escape(u.username)}">重置密码</button>
-    <button class="button ${u.enabled ? "danger" : ""}" data-action="set-enabled" data-id="${u.id}" data-enabled="${!u.enabled}" data-value="${escape(u.username)}">${u.enabled ? "停用" : "启用"}</button>` : "—"}</td></tr>`).join("")}
+    ${data.items.map(u => userRow(u, state.user.id)).join("")}
     </tbody></table></div>${pages(data, "users")}` : empty("未找到用户", "试试其他账号或称呼。")}</section>`;
 }
