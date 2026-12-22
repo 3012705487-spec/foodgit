@@ -72,7 +72,7 @@ function visual(dish) {
 
 export function traceView(trace) {
   if (trace.status === "pending") return "<p>规划过程正在同步，请稍后重新查看。</p>";
-  const steps = {interpret_request: "解析需求", calculate_targets: "计算营养目标",
+  const steps = {interpret_request: "解析需求", search_dishes: "检索相近菜品", calculate_targets: "计算营养目标",
     plan_meals: "筛选组合", review_plan: "复核结果", explain_plan: "生成说明"};
   const search = trace.search || {};
   const checks = (trace.review || []).map(r =>
@@ -149,10 +149,14 @@ export function catalogView(state, data) {
   return `${head(admin ? "菜品管理" : "菜品库", "浏览不同餐次的菜品、食材配比与单份营养。", admin ?
     '<button class="button primary" data-action="create-dish">添加菜品</button>' : "")}
     <div class="stack"><section class="card"><form id="filter" class="filters">
-      <label class="field">搜索菜名<input name="q" maxlength="48" value="${escape(state.filter.q)}" placeholder="例如：糙米饭"></label>
+      <label class="field">${admin ? "搜索菜名" : "菜名或饮食偏好"}<input name="q" maxlength="48" value="${escape(state.filter.q)}" placeholder="${admin ? "糙米饭" : "糙米饭、想喝点热乎乎的汤"}"></label>
       <label class="field">餐次<select name="meal">${options({ "": "全部餐次", ...MEALS }, state.filter.meal)}</select></label>
       <button class="button primary" type="submit">搜索</button>
-    </form></section>
+    </form>
+    ${data.search_mode === "semantic" ? '<p class="caption" role="status">按口味、口感、做法和食材匹配相近菜品。请展开食材与用量核对忌口。</p>' : ""}
+    ${data.search_mode === "literal_only" ? '<p class="caption">当前按菜名查找。过敏、忌口等限制请在饮食规划中设置。</p>' : ""}
+    ${data.search_mode === "unavailable" ? '<p class="caption">语义检索暂时不可用，仍可按菜名搜索。</p>' : ""}
+    </section>
     ${data.items.length ? `<div class="catalog-grid">${data.items.map((dish) => `<article class="card catalog-dish">
       ${visual(dish)}<div class="dish-copy"><span class="badge">${MEALS[dish.meal]} · ${dish.flavor}</span>
       <h3>${escape(dish.name)}</h3><p class="caption">${escape(dish.description)}</p>
@@ -205,7 +209,10 @@ export function recordsView(records, stats, plans) {
     </tbody></table></div></section>
   <section class="card"><h2 class="card-title">就餐明细</h2>${records.total ? `<div class="table-wrap"><table><thead>
     <tr><th>日期</th><th>餐次</th><th>菜品</th><th>食用量</th><th>能量</th><th>操作</th></tr></thead><tbody>
-    ${records.items.map((r) => `<tr><td>${r.eaten_on}</td><td>${MEALS[r.meal]}</td><td>${escape(r.dish_name)}${r.record_kind === "custom" ? '<p class="caption">自定义</p>' : ""}</td>
+    ${records.items.map((r) => `<tr><td>${r.eaten_on}</td><td>${MEALS[r.meal]}</td><td>
+      ${r.has_photo ? `<button type="button" class="meal-thumb" data-action="view-photo" aria-label="查看${escape(r.dish_name)}的照片">
+        <img data-record-photo data-id="${r.id}" data-source="${r.record_source}" alt="餐食照片"></button>` : ""}
+      ${escape(r.dish_name)}${r.record_kind === "custom" ? '<p class="caption">自定义</p>' : ""}</td>
       <td>${r.record_kind === "skipped" ? "—" : r.grams == null ? escape(r.amount_note || "未填写") : (r.amount_note ? escape(r.amount_note) + " · " : "") + (r.quantity || r.estimate?.fields?.includes("grams") ? "约 " : "") + num(r.grams) + " g"}</td><td>${r.kcal == null ? "未知" : (r.quantity || r.estimate?.fields?.includes("kcal") ? "约 " : "") + num(r.kcal) + " kcal"}${r.estimate ? `<p class="caption" title="${escape(r.estimate.basis)}">${escape(r.estimate.source)}估算</p>` : ""}</td>
       <td><button class="button plain" data-action="edit-record" data-id="${r.id}" data-source="${r.record_source || "catalog"}">修改</button>
         <button class="button plain danger" data-action="delete-record" data-id="${r.id}" data-source="${r.record_source || "catalog"}" data-value="${escape(r.dish_name)}">删除</button></td></tr>`).join("")}
@@ -229,6 +236,17 @@ function quantitySelect(current = "grams") {
   </select></label>`;
 }
 
+function photoField(record) {
+  return `<div class="photo-field" data-photo-field>
+    <label class="field">餐食照片（选填）<input name="meal_photo" type="file" accept="image/jpeg,image/png,image/webp"></label>
+    <p class="caption">仅自己可见，可上传一张 5 MB 以内的 JPG、PNG 或 WebP 图片。</p>
+    <div class="photo-preview" data-photo-preview ${record?.has_photo ? "" : "hidden"}>
+      <img alt="餐食照片预览" ${record?.has_photo ? `data-record-photo data-id="${record.id}" data-source="${record.record_source}"` : ""}>
+      <button type="button" class="button plain danger" data-action="remove-photo">移除照片</button>
+    </div>
+  </div>`;
+}
+
 export function logForm(dish, today, planId = "") {
   const plannedPortions = dish.portions ?? 1;
   const standardGrams = dish.standard_grams ?? dish.grams / plannedPortions;
@@ -240,6 +258,7 @@ export function logForm(dish, today, planId = "") {
     <label class="field" data-grams-field>实际食材用量（g）<input name="grams" type="number" min="0.1" max="${standardGrams * 5}" step="any" value="${dish.grams}" required></label>
     <p class="caption" data-quantity-preview></p>
     <p class="caption">常用单位按这道菜的标准配方换算；一碗、一盘或一份均以本菜品的一份为参考，可按实际克数修正。</p>
+    ${photoField()}
     ${error}<button class="button primary" type="submit">保存记录</button></form>`;
 }
 
@@ -274,6 +293,7 @@ export function actualRecordForm(catalog, today, record = null, preferredMeal = 
         </div><p class="caption">明确填写的数值优先；无法合理估计的项目仍保留未知。</p></details>
     </div>
     <div data-record-kind="skipped" ${kind !== "skipped" ? "hidden" : ""}><p class="caption">记录所选日期和餐次实际没有进食，不会记录任何菜品或摄入量。</p></div>
+    ${photoField(record)}
     ${error}<button class="button primary" type="submit">${record ? "保存修改" : "保存记录"}</button></form>`;
 }
 
@@ -291,6 +311,8 @@ export function dishForm(ingredients, dish = null) {
     <label class="field">菜品描述<input name="description" maxlength="160" value="${escape(dish?.description ?? "")}"></label>
     <div id="recipe-rows" class="stack">${dish ? dish.ingredients.map(i => recipeRow(ingredients, i)).join("") : recipeRow(ingredients)}</div>
     <button class="button" type="button" data-action="add-ingredient">＋ 添加食材</button>
+    <label class="field">菜品图片（选填）<input type="file" name="dish_photo" accept="image/jpeg,image/png,image/webp"></label>
+    <p class="caption">菜品图片会在公共菜品库展示，支持 5 MB 以内的 JPG、PNG 或 WebP。${dish?.image_url ? "未选择新图时保留原图。" : ""}</p>
     ${error}<button class="button primary" type="submit">保存菜品</button></form>`;
 }
 

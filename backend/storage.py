@@ -106,6 +106,12 @@ class Store:
                    (user_id,))
 
     def upgrade(self, db):
+        for table in ("intake_records", "manual_intake_records"):
+            if self.kind == "mysql":
+                if not db.execute(f"SHOW COLUMNS FROM {table} LIKE 'photo'").fetchone():
+                    db.execute(f"ALTER TABLE {table} ADD COLUMN photo MEDIUMBLOB")
+            elif not any(col["name"] == "photo" for col in db.execute(f"PRAGMA table_info({table})")):
+                db.execute(f"ALTER TABLE {table} ADD COLUMN photo BLOB")
         # Existing records predate recipe editing. Snapshot their best available
         # weight once, before any admin edits; the saved nutrient values stay intact.
         db.execute("""INSERT INTO intake_record_weights(record_id, grams)
@@ -399,14 +405,15 @@ class Store:
                 """SELECT * FROM (
                    SELECT r.id, r.dish_id, r.dish_name, r.eaten_on, r.meal, r.portions,
                           COALESCE(w.grams, n.grams * r.portions) AS grams, r.kcal, r.protein, r.carbs, r.fat,
-                          'catalog' AS record_source, 'catalog' AS record_kind, NULL AS amount_note, a.quantity, NULL AS estimate_metadata
+                          'catalog' AS record_source, 'catalog' AS record_kind, NULL AS amount_note, a.quantity,
+                          NULL AS estimate_metadata, r.photo IS NOT NULL AS has_photo
                    FROM intake_records r JOIN dish_nutrition n ON n.dish_id=r.dish_id
                    LEFT JOIN intake_record_weights w ON w.record_id=r.id
                    LEFT JOIN catalog_intake_amounts a ON a.record_id=r.id
                    WHERE r.user_id=?
                    UNION ALL
                    SELECT m.id, NULL, m.dish_name, m.eaten_on, m.meal, NULL, m.grams, m.kcal, m.protein, m.carbs, m.fat,
-                          'manual', m.record_kind, m.amount_note, NULL, e.metadata
+                          'manual', m.record_kind, m.amount_note, NULL, e.metadata, m.photo IS NOT NULL
                    FROM manual_intake_records m LEFT JOIN manual_intake_estimates e ON e.record_id=m.id WHERE m.user_id=?
                    ) AS actual_records ORDER BY eaten_on DESC, id DESC, record_source LIMIT ? OFFSET ?""",
                 (user_id, user_id, size, (page - 1) * size),
@@ -415,6 +422,7 @@ class Store:
             for row in rows:
                 item = dict(row)
                 meta = item.pop("estimate_metadata")
+                item["has_photo"] = bool(item["has_photo"])
                 item["estimate"] = json.loads(meta) if meta else None
                 if item["quantity"] in QUANTITIES:
                     item["amount_note"] = QUANTITIES[item["quantity"]][1]
@@ -467,8 +475,21 @@ class Store:
                 values = [dish[n] * portions for n in NUTRIENTS]
                 grams = dish["grams"] * portions
                 name = dish["name"]
-            return self._insert_catalog_record(db, user_id, record["dish_id"], name, eaten_on,
-                                               record["meal"], portions, grams, values, quantity=quantity)
+            record_id = self._insert_catalog_record(db, user_id, record["dish_id"], name, eaten_on,
+                                                    record["meal"], portions, grams, values, quantity=quantity)
+            self._attach_photo(db, user_id, record_id, "catalog", record.get("_photo"))
+            return record_id
+
+    def _attach_photo(self, db, user_id, record_id, source, photo):
+        if photo:
+            table = self._record_table(source)
+            db.execute(f"UPDATE {table} SET photo=? WHERE id=? AND user_id=?", (photo, record_id, user_id))
+
+    def record_photo(self, user_id, record_id, source):
+        table = self._record_table(source)
+        with self.connection() as db:
+            row = db.execute(f"SELECT photo FROM {table} WHERE id=? AND user_id=?", (record_id, user_id)).fetchone()
+            return row["photo"] if row else None
 
     def save_actual_record(self, user_id, record, old_source=None, old_id=None):
         """Create/edit actual intake; moving sources is one atomic transaction."""
@@ -560,6 +581,9 @@ class Store:
                 if estimate and kind == "custom":
                     db.execute("INSERT INTO manual_intake_estimates VALUES (?, ?)",
                                (record_id, json.dumps(estimate, ensure_ascii=False)))
+            if kind != "skipped":
+                photo = record.get("_photo", previous["photo"] if previous is not None else None)
+                self._attach_photo(db, user_id, record_id, source, photo)
             return {"id": record_id, "record_source": source, "record_kind": kind, "estimate": estimate}
 
     def owns_record(self, user_id, record_id, source="catalog"):

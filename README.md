@@ -2,7 +2,7 @@
 
 面向有日常饮食管理需求的用户，提供「填写画像 → 描述饮食需求 → 生成一日饮食方案 → 记录和修正实际摄入 → 查看统计」的本地课程设计原型。支持完整三餐与用户明确要求的部分餐次方案。空数据库启动后会初始化 300 道菜品、71 种食材和三个演示账号。
 
-## 本机双库运行与验收
+## 本机运行与验收
 
 本工作目录已经迁移。直接运行 `python run.py`，启动器会复用运行中的项目数据库，或在缺少进程时启动本机实例。两个实例只监听本机，独立于系统的 3306 服务。退出应用后数据库继续运行。`.env` 和 `runtime/` 包含私有连接配置、凭据、备份及数据库文件，请勿分发。
 
@@ -10,6 +10,7 @@
 | --- | --- | --- |
 | MySQL 5.7.44 | 3307，food_sequence | 用户、配方、就餐、方案、餐次及文档投递与清理任务 |
 | MongoDB 8.0.40 | 27018，food_sequence.agent_runs | 保存工具调用和复核项，在“饮食记录 → 规划历史 → 规划过程”中查看 |
+| ChromaDB | 本机嵌入式，默认目录 runtime/chroma | 索引菜品的中文向量，按相似度检索候选菜品 |
 
 1. 启动后访问 [健康检查](http://127.0.0.1:8000/api/health)，检查 sql_store 和 plan_store 显示 mysql、document_store 显示 mongodb，两个 databases 状态均为 ok。
 2. 创建一份方案，检查“规划历史”中的“查看方案”和“规划过程”。后者通过 GET /api/plans/{plan_id}/trace 按用户和方案编号读取 MongoDB。待同步时显示提示。MySQL 的 snapshot、payload 为表内 JSON 字段，分别用于读取快照与重新投递。
@@ -17,6 +18,18 @@
 4. 性能测试使用 food_bench_ 前缀的独立数据库。19 张 MySQL 基表共 230 万行，MongoDB 集合 10 万份文档。复验方法和合成样本随 output 目录的测试资料提供。不要向业务库导入性能数据。
 
 在其他 Windows 机器上使用本地托管模式时，准备 Python 3.12、MySQL 5.7.44（默认 D:/mysql/bin，可以用系统环境变量 FOOD_MYSQL_BIN 指定）和位于 runtime/services/mongodb/ 下的 MongoDB 8.0 mongod.exe。安装 requirements.txt 后，首次运行 `python scripts/setup_local_databases.py`。此脚本仅适用于空实例或默认路径下的旧 SQLite 应用。须先停止旧项目进程并确保两端口空闲。脚本备份原始数据后初始化带访问控制的实例，迁移数据并核对后切换本地配置。已完成迁移的项目无需重复执行。
+
+## 菜品语义检索和餐食照片
+
+安装依赖后，第一次在新环境运行 `python scripts/setup_dish_search.py`。脚本从 [Xenova 的中文 BGE 转换版本](https://huggingface.co/Xenova/bge-small-zh-v1.5)下载分词器和 ONNX 权重，校验文件后保存到 `runtime/models/bge-small-zh-v1.5`。本机已有校验通过的文件时可离线运行。启动后，健康检查中的 `dish_search.state` 应为 `ready`，`count` 显示已索引的菜品数。
+
+普通用户在菜品库搜索时优先匹配菜名。没有命中时，可输入“早上想喝点稀的”“晚餐想吃点好嚼的”等描述。系统用 [BGE 中文模型](https://huggingface.co/BAAI/bge-small-zh-v1.5)在本机编码查询，将检索范围限定在所选餐次，按向量相似度和菜谱属性返回至多 16 个候选。饮食规划也会检索模糊偏好，结合营养目标、近期记录和忌口安排餐食。语义相似度仅用于排序，饮食限制请在画像或规划中明确填写。规划过程中的“检索相近菜品”表示本次使用了向量候选。
+
+ChromaDB 只保存公共菜谱相关内容。应用启动和下一次语义检索时，系统根据当前菜库补充、更新或移除向量。默认单进程持久化，多进程使用独立内存索引。缺少模型或索引服务异常时，仍可按菜名搜索和生成方案。设置 `FOOD_CHROMA_ENABLED=0` 可关闭向量检索。
+
+自定义记餐、从菜品库或规划方案记餐均可附一张个人餐食照片。在“饮食记录 → 就餐明细”中点击缩略图查看大图，选择“修改”可更换或移除。支持最大 5 MB、1600 万像素的静态 JPG、PNG 和 WebP。系统校正方向并重编码为最长边 1280 像素的 JPEG，清除原始元数据。个人照片仅记录所有者可读，随记录一起保存和删除，改为未进食时清除。菜品管理员上传的公共菜品配图另存于 `runtime/images`。个人照片不进入菜品索引或在线估算请求。
+
+已有库首次启动时会为 `intake_records` 和 `manual_intake_records` 各增加一个可空的 `photo` 字段，数据库账号需要相应的 ALTER 权限。新建或修改记录时，`photo_base64` 为图片文件的 Base64 编码，不带数据 URL 前缀。省略该字段可保留已有照片，显式传入 `null` 可移除照片。列表只返回 `has_photo`，读取时使用该条记录的编号和来源。
 
 ## 更新日志
 
@@ -119,6 +132,7 @@
 
 ```powershell
 python -m pip install -r requirements.txt
+python scripts/setup_dish_search.py
 python run.py
 ```
 
@@ -280,6 +294,7 @@ MySQL 中主要数据表如下。
 | `PUT /api/records/{record_id}?source=catalog\|manual` | 普通用户 | 修正实际记录，支持不同记录类型之间转换 |
 | `DELETE /api/records/{record_id}?source=catalog\|manual` | 普通用户 | 删除指定来源的实际记录 |
 | `GET /api/records`、`GET /api/stats` | 普通用户 | 同时读取菜库和手动记录、已知营养汇总及未知状态 |
+| `GET /api/records/{record_id}/photo?source=catalog\|manual` | 普通用户 | 获取本人就餐照片，返回 JPEG |
 
 实际记录请求的 `kind` 可以是 `catalog`、`custom` 或 `skipped`。更新、删除时的 `source` 表示现有记录的物理来源（默认 `catalog`），须使用查询结果中的 `record_source` 和 ID 定位；跨来源转换后可能返回新的 ID。业务接口需要 Bearer Token，且服务端严格校验权限。菜库用量可提交 `quantity`（如 `half:碗`、`two:碗`）或原先的用量字段，不可同时提交；自定义记录提交 `estimate_missing=true` 时才估算空字段（原 API 请求默认不启用，网页默认勾选）。
 
@@ -302,6 +317,7 @@ MySQL 中主要数据表如下。
 ```powershell
 python -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -r requirements.txt
+.\.venv\Scripts\python.exe scripts\setup_dish_search.py
 Copy-Item .env.example .env
 # 编辑 .env 后启动
 .\.venv\Scripts\python.exe run.py

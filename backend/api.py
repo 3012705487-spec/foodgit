@@ -1,5 +1,7 @@
 from contextlib import asynccontextmanager
 import asyncio
+import base64
+import binascii
 from datetime import date, timedelta
 from io import BytesIO
 import os
@@ -14,7 +16,7 @@ import pymysql
 
 from fastapi import Depends, FastAPI, HTTPException, Path, Query, Request
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, Response
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from fastapi.staticfiles import StaticFiles
 from PIL import Image, ImageOps, UnidentifiedImageError
@@ -22,6 +24,7 @@ from starlette.concurrency import run_in_threadpool
 
 from .agent import generate_plan
 from .config import Settings
+from .dish_search import DishSearch, eligible
 from .concurrency import PlanningJobs, ServiceBusy
 from .documents import LocalDocuments, MongoDocuments
 from .intent_client import DeepSeekIntentClient
@@ -73,19 +76,42 @@ def dashboard_stats(store, user_id, end, days):
     }
 
 
-def save_image(content, images, dish_id, store):
+def normalize_image(content, size):
     try:
         with Image.open(BytesIO(content), formats=("JPEG", "PNG", "WEBP")) as source:
             if source.width * source.height > 16_000_000 or getattr(source, "is_animated", False):
                 raise Invalid("请上传 1600 万像素以内的静态图片。")
             source = ImageOps.exif_transpose(source)
-            source.thumbnail((720, 540))
+            source.thumbnail(size)
             source = source.convert("RGBA")
             image = Image.new("RGB", source.size, "white")
             image.paste(source, mask=source.getchannel("A"))
+            return image
     except (Image.DecompressionBombError, UnidentifiedImageError, OSError, SyntaxError) as exc:
         raise Invalid("图片无法读取，请上传有效的 JPG、PNG 或 WebP。") from exc
 
+
+def record_values(payload):
+    values = payload.model_dump(exclude={"photo_base64"})
+    if "photo_base64" not in payload.model_fields_set:
+        return values
+    values["_photo"] = None
+    if payload.photo_base64 is not None:
+        try:
+            data = base64.b64decode(payload.photo_base64, validate=True)
+        except (binascii.Error, ValueError) as exc:
+            raise Invalid("餐食照片编码无效。") from exc
+        if len(data) > MAX_UPLOAD:
+            raise Invalid("餐食照片不得超过 5 MB。")
+        image = normalize_image(data, (1280, 1280))
+        output = BytesIO()
+        image.save(output, "JPEG", quality=85, optimize=True)
+        values["_photo"] = output.getvalue()
+    return values
+
+
+def save_image(content, images, dish_id, store):
+    image = normalize_image(content, (720, 540))
     key = f"dish-{dish_id}.jpg"
     if not store.set_image(dish_id, key):
         raise HTTPException(404, "菜品不存在。")
@@ -118,7 +144,7 @@ def create_app(data_dir=None, settings=None):
         nonlocal store
         images.mkdir(parents=True, exist_ok=True)
         store = MySQLStore(settings) if settings.sql_backend == "mysql" else Store(data_dir / "food.sqlite3")
-        docs = intent_client = jobs = worker = None
+        docs = intent_client = jobs = worker = search = None
         stop = asyncio.Event()
         try:
             await run_in_threadpool(store.initialize)
@@ -131,6 +157,10 @@ def create_app(data_dir=None, settings=None):
             jobs = PlanningJobs(settings.plan_workers, settings.plan_queue_size, settings.plan_queue_timeout)
             service = PlanService(store, docs)
             app.state.store = store
+            search = DishSearch(data_dir / "chroma") if settings.chroma_enabled else None
+            app.state.dish_search = search
+            if search:
+                await run_in_threadpool(lambda: search.search(store.dishes()[0]))
             app.state.documents = docs
             app.state.plan_service = service
             app.state.intent_client = intent_client
@@ -150,6 +180,8 @@ def create_app(data_dir=None, settings=None):
                 await run_in_threadpool(docs.close)
             if isinstance(store, MySQLStore):
                 await run_in_threadpool(store.close)
+            if search:
+                await run_in_threadpool(search.close)
 
     app = FastAPI(title="食序 · 饮食规划 API", version="0.5.0", lifespan=lifespan)
     bearer = HTTPBearer(auto_error=False)
@@ -229,6 +261,7 @@ def create_app(data_dir=None, settings=None):
         return {
             "status": "ok" if all(value == "ok" for value in databases.values()) and pending == 0 else "degraded",
             "sql_store": store.kind, "plan_store": store.kind, "document_store": app.state.documents.kind,
+            "dish_search": app.state.dish_search.status() if app.state.dish_search else {"state": "disabled"},
             "deepseek_configured": app.state.intent_client is not None,
             "intent_prompt_version": getattr(app.state.intent_client, "prompt_version", None),
             "planning_jobs": app.state.plan_jobs.stats(),
@@ -275,8 +308,19 @@ def create_app(data_dir=None, settings=None):
     @app.get("/api/dishes")
     def dishes(_user=Depends(catalog_reader), meal: Meal | None = None, q: str = Query("", max_length=48),
                page: PAGE = 1, size: SIZE = 8):
-        rows, total = store.dishes(meal, q.strip(), page, size)
-        return paginated(rows, total, page, size)
+        query = q.strip()
+        rows, total = store.dishes(meal, query, page, size)
+        mode = "name" if query else "all"
+        search = app.state.dish_search
+        if query and not total and search and _user["role"] == "member":
+            if eligible(query):
+                matches = search.search(store.dishes()[0], query, meal)
+                total = len(matches)
+                rows = matches[(page - 1) * size:page * size]
+                mode = "semantic" if search.state == "ready" else "unavailable"
+            else:
+                mode = "literal_only"
+        return {**paginated(rows, total, page, size), "search_mode": mode}
 
     @app.post("/api/dishes", status_code=201)
     def add_dish(payload: DishInput, _admin=Depends(dish_admin)):
@@ -324,7 +368,8 @@ def create_app(data_dir=None, settings=None):
     @app.post("/api/plans", status_code=201)
     async def create_plan(payload: PlanRequest, user=Depends(member)):
         def execute():
-            result = generate_plan(store, user["id"], payload.model_dump(), client=app.state.intent_client)
+            options = {"dish_search": app.state.dish_search} if app.state.dish_search else {}
+            result = generate_plan(store, user["id"], payload.model_dump(), client=app.state.intent_client, **options)
             return app.state.plan_service.save(user["id"], result)
 
         return await app.state.plan_jobs.run(execute)
@@ -367,13 +412,21 @@ def create_app(data_dir=None, settings=None):
 
     @app.post("/api/records", status_code=201)
     def log_record(payload: Record, user=Depends(member)):
-        return {"id": store.log_meal(user["id"], payload.model_dump())}
+        return {"id": store.log_meal(user["id"], record_values(payload))}
+
+    @app.get("/api/records/{record_id}/photo")
+    def get_record_photo(record_id: ID, source: Literal["catalog", "manual"] = "catalog", user=Depends(member)):
+        photo = store.record_photo(user["id"], record_id, source)
+        if not photo:
+            raise HTTPException(404, "餐食照片不存在。")
+        return Response(photo, media_type="image/jpeg",
+                        headers={"Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff"})
 
     @app.post("/api/records/actual", status_code=201)
     def create_actual_record(payload: ActualRecord, user=Depends(member)):
         if payload.eaten_on > date.today():
             raise Invalid("不能记录未来的就餐日期。")
-        return store.save_actual_record(user["id"], estimate_record(payload.model_dump(), store, app.state.intent_client))
+        return store.save_actual_record(user["id"], estimate_record(record_values(payload), store, app.state.intent_client))
 
     @app.put("/api/records/{record_id}")
     def update_record(record_id: ID, payload: ActualRecord, source: Literal["catalog", "manual"] = "catalog", user=Depends(member)):
@@ -381,7 +434,7 @@ def create_app(data_dir=None, settings=None):
             raise Invalid("不能记录未来的就餐日期。")
         if not store.owns_record(user["id"], record_id, source):
             raise HTTPException(404, "记录不存在。")
-        result = store.save_actual_record(user["id"], estimate_record(payload.model_dump(), store, app.state.intent_client), source, record_id)
+        result = store.save_actual_record(user["id"], estimate_record(record_values(payload), store, app.state.intent_client), source, record_id)
         if result is None:
             raise HTTPException(404, "记录不存在。")
         return result

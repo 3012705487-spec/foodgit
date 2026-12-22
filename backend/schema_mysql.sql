@@ -73,6 +73,7 @@ CREATE TABLE IF NOT EXISTS intake_records (
     protein DOUBLE NOT NULL,
     carbs DOUBLE NOT NULL,
     fat DOUBLE NOT NULL,
+    photo MEDIUMBLOB,
     INDEX idx_intake_user_date (user_id, eaten_on, id),
     FOREIGN KEY (user_id) REFERENCES users(id),
     FOREIGN KEY (dish_id) REFERENCES dishes(id)
@@ -159,6 +160,7 @@ CREATE TABLE IF NOT EXISTS manual_intake_records (
     protein DOUBLE,
     carbs DOUBLE,
     fat DOUBLE,
+    photo MEDIUMBLOB,
     INDEX idx_manual_intake_user_date (user_id, eaten_on, id),
     FOREIGN KEY (user_id) REFERENCES users(id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;

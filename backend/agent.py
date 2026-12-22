@@ -8,6 +8,7 @@ from .intents import (
     UnresolvedCondition, interpret_locally, strip_lead_in,
 )
 from .nutrition import LABELS, apply_requested_ranges, calculate_targets
+from .dish_search import eligible, meal_scope
 from .plan_review import review_plan
 from .plan_explanation import build_explanation
 from .planner import MEAL_NAMES, matches_group, meets_energy_preference, plan_meals
@@ -17,7 +18,7 @@ from .storage import Invalid
 
 
 from .semantic_policy import (
-    ACTION_CUE, REQUEST_CUE, CLINICAL_CUE, literal_hard_request, ordinary_preference, culinary_attributes,
+    ACTION_CUE, REQUEST_CUE, CLINICAL_CUE, MILD, OIL, TEXTURE, literal_hard_request, ordinary_preference, culinary_attributes,
 )
 
 SCOPE_CUE = re.compile(r"全天|全日|每天|一天|日总|三餐都|所有餐次")
@@ -450,7 +451,38 @@ CONDITION_REASONS = {
 }
 
 
-def interpret(message, profile, ingredients, request, client=None, *, catalog=()):
+def add_search_preferences(parsed, clauses, catalog, search):
+    """Resolve broad positive wishes to ranked recipes. Leave all constraints intact."""
+    active = None
+    matched = set()
+    for text in clauses:
+        inherited, active = clause_context(text, active)
+        scope = meal_scope(text, inherited)
+        culinary = ordinary_preference(text) or any(cue.search(text) for cue in (MILD, OIL, TEXTURE))
+        if (not eligible(text) or not culinary or len(matched) >= 6
+                or re.search(r"\d|热量|千卡|增肌|减脂|均衡|换换|不重复", text)
+                or any(d["name"] in text for d in catalog)):
+            continue
+        prefs = parsed.meals.get(scope) if scope else parsed
+        if prefs and (prefs.skip_meal or prefs.require or prefs.require_dishes or prefs.prefer or prefs.prefer_dishes):
+            continue
+        hits = search.search(catalog, text, scope, limit=10)
+        if not hits:
+            continue
+        if prefs is None:
+            prefs = parsed.meals.setdefault(scope, MealIntent())
+        existing = [g for g in prefs.semantic_preferences if g.label != text[:48]]
+        if len(existing) >= 8:
+            continue
+        prefs.semantic_preferences = existing + [SemanticChoice(label=text[:48], dish_ids=[d["id"] for d in hits])]
+        matched.add(text)
+    if matched:
+        parsed.unresolved = [issue for issue in parsed.unresolved
+                             if issue.required or issue.reason != "ambiguous" or issue.text not in matched]
+    return matched
+
+
+def interpret(message, profile, ingredients, request, client=None, *, catalog=(), dish_search=None):
     vocabulary = FoodVocabulary(ingredients)
     recipes = RecipeVocabulary(catalog)
     local = interpret_locally(message, vocabulary, recipes)
@@ -479,6 +511,14 @@ def interpret(message, profile, ingredients, request, client=None, *, catalog=()
             source = "local_fallback" if client else "local"
         elif client:
             source = "local_fallback"
+        retrieved = add_search_preferences(parsed, clauses, catalog, dish_search) if dish_search else set()
+        if retrieved:
+            diagnostic["dish_retrieval"] = "chromadb"
+            for row in coverage:
+                if row["text"] in retrieved:
+                    row["retrieval"] = "chromadb"
+                    if row["status"] == "unresolved" and not any(c.text == row["text"] for c in parsed.unresolved):
+                        row["status"] = "inferred"
 
     for meal, prefs in local.meals.items():
         if prefs.skip_meal:
@@ -651,14 +691,14 @@ def explain(plan, intent, targets, recent):
     return explanation
 
 
-def generate_plan(store, user_id, request, today=None, *, client=None):
+def generate_plan(store, user_id, request, today=None, *, client=None, dish_search=None):
     today = today or date.today()
     profile = store.profile(user_id)
     ingredients = store.ingredients()
     if set(request["exclude"]) - {item["id"] for item in ingredients}:
         raise Invalid("包含未知食材，请从食材列表选择。")
     catalog = store.dishes()[0]
-    intent = interpret(request["message"], profile, ingredients, request, client, catalog=catalog)
+    intent = interpret(request["message"], profile, ingredients, request, client, catalog=catalog, dish_search=dish_search)
     targets = calculate_targets(profile, intent["goal"], intent["high_protein"],
                                 low_carb=intent["low_carb"], low_fat=intent["low_fat"])
     apply_requested_ranges(targets, intent["nutrients"], intent["nutrient_targets"])
@@ -671,5 +711,6 @@ def generate_plan(store, user_id, request, today=None, *, client=None):
         **plan, "request": request["message"], "intent": intent, "targets": targets,
         "review": review,
         "explanation": explanation, "explanation_detail": detail, "explanation_diagnostics": diagnostics,
-        "tools": ["interpret_request", "calculate_targets", "plan_meals", "review_plan", "explain_plan"],
+        "tools": ["interpret_request", *(["search_dishes"] if intent["semantic_diagnostics"].get("dish_retrieval") else []),
+                  "calculate_targets", "plan_meals", "review_plan", "explain_plan"],
     }

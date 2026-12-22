@@ -32,6 +32,7 @@ async function api(path, {method = "GET", data} = {}) {
     cache: "no-store",
   });
   if (response.status === 204) return;
+  if (response.ok && response.headers.get("content-type")?.startsWith("image/")) return response.blob();
   const json = await response.json().catch(() => ({}));
   if (!response.ok) {
     if (response.status === 401 && path !== "/auth/login") {
@@ -59,6 +60,7 @@ function clearSession() {
     draft: { message: "", vegetarian: false, exclude: [] },
   });
   if (dialog.open) dialog.close();
+  dialog.replaceChildren();
 }
 
 function showLogin() {
@@ -143,7 +145,10 @@ async function render() {
       state.recordItems = records.items;
       html = recordsView(records, stats, plans);
     }
-    if (current === revision) main.innerHTML = html;
+    if (current === revision) {
+      main.innerHTML = html;
+      loadRecordPhotos(main);
+    }
   } catch (error) {
     if (current === revision) main.innerHTML = `<section class="card"><p class="error">${escape(error.message)}</p>
       <button class="button" data-action="reload">重试</button></section>`;
@@ -154,6 +159,33 @@ function openDialog(title, html) {
   dialog.innerHTML = `<div class="sectionhead"><h2 id="dialog-title">${escape(title)}</h2>
     <button class="button plain" data-action="close" aria-label="关闭">×</button></div>${html}`;
   dialog.showModal();
+  loadRecordPhotos(dialog);
+}
+
+function asDataUrl(file) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(reader.result);
+    reader.onerror = () => reject(new Error("照片读取失败，请重新选择。"));
+    reader.readAsDataURL(file);
+  });
+}
+
+function loadRecordPhotos(container) {
+  for (const img of container.querySelectorAll("img[data-record-photo]")) {
+    const {id, source} = img.dataset;
+    api(`/records/${id}/photo?source=${encodeURIComponent(source)}`).then(asDataUrl).then(url => {
+      if (img.isConnected && img.hasAttribute("data-record-photo")) img.src = url;
+    }).catch(() => { img.alt = "照片暂不可用"; });
+  }
+}
+
+async function photoPayload(form) {
+  const file = form.elements.meal_photo.files[0];
+  if (!file) return form.dataset.removePhoto ? {photo_base64: null} : {};
+  if (file.size > 5 * 1024 * 1024) throw new Error("照片不能超过 5 MB。");
+  const url = await asDataUrl(file);
+  return {photo_base64: url.slice(url.indexOf(",") + 1)};
 }
 
 function recordMeal(dish, planId = "") {
@@ -183,6 +215,8 @@ function syncQuantity(form) {
 }
 function updateActualFields(form) {
   const kind = form.elements.kind.value;
+  $("[data-photo-field]", form).hidden = kind === "skipped";
+  form.elements.meal_photo.disabled = kind === "skipped";
   for (const group of form.querySelectorAll("[data-record-kind]")) {
     const active = group.dataset.recordKind === kind;
     group.hidden = !active;
@@ -203,8 +237,31 @@ async function openActualRecord(record = null, meal = "breakfast", kind = "custo
   updateActualFields($("#actual-record", dialog));
 }
 
-document.addEventListener("change", (e) => {
+document.addEventListener("change", async (e) => {
   const form = e.target.form;
+  if (e.target.name === "meal_photo") {
+    const input = e.target, file = input.files[0];
+    const preview = $("[data-photo-preview]", form);
+    const img = $("img", preview);
+    if (!file) return;
+    try {
+      if (file.size > 5 * 1024 * 1024) throw new Error("照片不能超过 5 MB。");
+      if (!["image/jpeg", "image/png", "image/webp"].includes(file.type)) {
+        throw new Error("请选择 JPG、PNG 或 WebP 照片。");
+      }
+      const url = await asDataUrl(file);
+      if (input.files[0] !== file) return;
+      img.removeAttribute("data-record-photo");
+      img.src = url;
+      preview.hidden = false;
+      delete form.dataset.removePhoto;
+    } catch (error) {
+      input.value = "";
+      $(".error", form).textContent = error.message;
+      if (!img.hasAttribute("data-record-photo")) preview.hidden = true;
+    }
+    return;
+  }
   if (form?.id === "record") {
     if (e.target.name === "quantity") {
       if (e.target.value === "grams" && !form.elements.grams.value) form.elements.grams.value = form.dataset.plannedGrams;
@@ -305,6 +362,7 @@ document.addEventListener("submit", async (e) => {
         const portions = grams === Number(form.dataset.plannedGrams)
           ? Number(form.dataset.plannedPortions) : grams / Number(form.dataset.standardGrams);
         await api("/records", {method: "POST", data: {
+          ...await photoPayload(form),
           eaten_on: data.eaten_on, meal: data.meal, dish_id: Number(form.dataset.id),
           ...(data.quantity === "grams" ? {portions} : {quantity: data.quantity}),
           ...(form.dataset.planId ? {plan_id: form.dataset.planId, plan_meal: form.dataset.planMeal} : {}),
@@ -316,6 +374,7 @@ document.addEventListener("submit", async (e) => {
       case "actual-record": {
         const numberOrNull = value => value === "" || value == null ? null : Number(value);
         const payload = {kind: data.kind, eaten_on: data.eaten_on, meal: data.meal};
+        if (payload.kind !== "skipped") Object.assign(payload, await photoPayload(form));
         if (payload.kind === "catalog") {
           payload.dish_id = Number(data.dish_id);
           if (data.quantity === "grams") payload.grams = Number(data.catalog_grams);
@@ -343,14 +402,24 @@ document.addEventListener("submit", async (e) => {
         const ingredients = formData.getAll("ingredient").map((id, i) =>
           ({id: Number(id), grams: Number(formData.getAll("grams")[i])}));
         const editing = form.id === "edit-dish";
-        await api(editing ? "/dishes/" + form.dataset.id : "/dishes", {method: editing ? "PUT" : "POST", data: {
+        const file = form.elements.dish_photo.files[0];
+        if (file && file.size > 5 * 1024 * 1024) throw new Error("图片不能超过 5 MB。");
+        const savedDish = await api(editing ? "/dishes/" + form.dataset.id : "/dishes", {method: editing ? "PUT" : "POST", data: {
           name: data.name, flavor: data.flavor, meal: data.meal, description: data.description, ingredients,
         }});
+        let message = editing ? "菜品已更新" : "菜品已加入菜库";
+        if (file) {
+          try {
+            await api("/dishes/" + savedDish.id + "/image", {method: "PUT", data: file});
+          } catch (error) {
+            message = "菜品已保存，图片上传失败。" + error.message + "请使用“上传图片”重试。";
+          }
+        }
         dialog.close();
         state.filter = {q: data.name, meal: ""};
         state.pages.catalog = 1;
         await render();
-        notice(editing ? "菜品已更新" : "菜品已加入菜库");
+        notice(message);
         break;
       }
       case "upload": {
@@ -444,6 +513,23 @@ document.addEventListener("click", async (e) => {
       case "log-dish":
         recordMeal(state.catalog.find(d => d.id === Number(id)));
         break;
+      case "view-photo": {
+        const image = $("img", button);
+        if (!image.src) throw new Error("照片暂未加载，请稍后再试。");
+        openDialog("餐食照片", '<img class="meal-full" alt="餐食照片">');
+        $(".meal-full", dialog).src = image.src;
+        break;
+      }
+      case "remove-photo": {
+        const form = button.form;
+        form.elements.meal_photo.value = "";
+        form.dataset.removePhoto = "1";
+        const preview = $("[data-photo-preview]", form);
+        preview.hidden = true;
+        $("img", preview).removeAttribute("data-record-photo");
+        $("img", preview).removeAttribute("src");
+        break;
+      }
       case "custom-record":
         await openActualRecord();
         break;

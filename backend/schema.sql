@@ -67,7 +67,8 @@ CREATE TABLE IF NOT EXISTS intake_records (
     kcal REAL NOT NULL,
     protein REAL NOT NULL,
     carbs REAL NOT NULL,
-    fat REAL NOT NULL
+    fat REAL NOT NULL,
+    photo BLOB
 );
 CREATE INDEX IF NOT EXISTS idx_intake_user_date ON intake_records(user_id, eaten_on DESC, id DESC);
 CREATE TABLE IF NOT EXISTS intake_daily_meals (
@@ -161,7 +162,8 @@ CREATE TABLE IF NOT EXISTS manual_intake_records (
     kcal REAL,
     protein REAL,
     carbs REAL,
-    fat REAL
+    fat REAL,
+    photo BLOB
 );
 CREATE INDEX IF NOT EXISTS idx_manual_intake_user_date ON manual_intake_records(user_id, eaten_on DESC, id DESC);
 

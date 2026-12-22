@@ -20,6 +20,7 @@ class Settings:
     mongo_uri: str | None = field(default=None, repr=False)
     mongo_database: str = "food_sequence"
     deepseek_api_key: str = field(default="", repr=False)
+    chroma_enabled: bool = False
     # All capacities are per server process; choose conservatively on a laptop.
     plan_workers: int = 2
     plan_queue_size: int = 8
@@ -59,6 +60,7 @@ class Settings:
             mongo_uri=None if mongo_uri.lower() in {"", "none", "null", "off", "false"} else mongo_uri,
             mongo_database=values.get("FOOD_MONGO_DATABASE", "food_sequence"),
             deepseek_api_key=(values.get("FOOD_DEEPSEEK_API_KEY") or "").strip(),
+            chroma_enabled=values.get("FOOD_CHROMA_ENABLED", "1").lower() not in {"0", "off", "false"},
             plan_workers=int(values.get("FOOD_PLAN_WORKERS", "2")),
             plan_queue_size=int(values.get("FOOD_PLAN_QUEUE_SIZE", "8")),
             plan_queue_timeout=float(values.get("FOOD_PLAN_QUEUE_TIMEOUT", "8")),

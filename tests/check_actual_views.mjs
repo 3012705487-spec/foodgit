@@ -52,6 +52,13 @@ assert.ok(signup.includes('id="register"') && signup.includes("确认密码") &&
 assert.ok(!signup.includes('name="role"'));
 const dish = {id:1,meal:"lunch",name:"测试菜品",grams:300,kcal:400};
 const catalog = logForm(dish,record.eaten_on);
+for (const html of [catalog, form]) {
+  assert.ok(html.includes('name="meal_photo"') && html.includes("仅自己可见"));
+}
+const withPhoto = {...record, has_photo:true};
+const photoRows = recordsView({items:[withPhoto],total:1,page:1,size:8},stats,{items:[],total:0,page:1,size:8});
+assert.ok(photoRows.includes('data-action="view-photo"') && !rows.includes('data-action="view-photo"'));
+assert.ok(actualRecordForm([],record.eaten_on,withPhoto).includes("data-record-photo"));
 for (const marker of ["半碗","两碗","按克数填写","data-quantity-preview","data-standard-kcal"])
   assert.ok(catalog.includes(marker), marker);
 assert.ok(!catalog.includes("0.8碗"));
@@ -65,6 +72,8 @@ assert.ok(actualRecordForm([dish],record.eaten_on,estimate).includes('name="esti
 const dishes = { items: [{...dish, ingredients: []}], total: 1, page: 1, size: 6 };
 const management = catalogView({user: {role: "dish_admin"}, filter: {}}, dishes);
 const browsing = catalogView({user: {role: "member"}, filter: {}}, dishes);
+const matches = catalogView({user: {role: "member"}, filter: {}}, {...dishes, search_mode:"semantic"});
+assert.ok(matches.includes("匹配相近菜品") && !management.includes("匹配相近菜品"));
 for (const action of ["create-dish", "edit-dish", "image"]) {
   assert.ok(management.includes(`data-action="${action}"`));
   assert.ok(!browsing.includes(`data-action="${action}"`));

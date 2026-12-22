@@ -50,7 +50,7 @@ class MySQLStore(Store):
         return pymysql.connect(
             host=self.settings.mysql_host, port=self.settings.mysql_port,
             user=self.settings.mysql_user, password=self.settings.mysql_password,
-            database=self.settings.mysql_database, charset="utf8mb4",
+            database=self.settings.mysql_database, charset="utf8mb4", binary_prefix=True,
             cursorclass=pymysql.cursors.DictCursor, autocommit=False,
             connect_timeout=5, read_timeout=10, write_timeout=10,
             client_flag=pymysql.constants.CLIENT.FOUND_ROWS,

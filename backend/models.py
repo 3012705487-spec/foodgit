@@ -38,7 +38,12 @@ class PlanRequest(Input):
     vegetarian: bool = False
 
 
-class Record(Input):
+class PhotoInput(Input):
+    # Omitted on edit keeps the original. An explicit null removes it.
+    photo_base64: str | None = Field(default=None, max_length=6_990_508, repr=False)
+
+
+class Record(PhotoInput):
     dish_id: PositiveId
     meal: Meal
     eaten_on: date
@@ -56,7 +61,7 @@ class Record(Input):
         return self
 
 
-class ActualRecord(Input):
+class ActualRecord(PhotoInput):
     """A correction or new actual meal, independent of the historical plan."""
     kind: Literal["catalog", "custom", "skipped"]
     meal: Meal
@@ -85,6 +90,8 @@ class ActualRecord(Input):
                 raise ValueError("请填写自定义餐食名称，不需要选择菜库菜品。")
         elif self.dish_id is not None or self.grams is not None or self.quantity is not None or self.estimate_missing or any(v is not None for v in manual_values):
             raise ValueError("未进食记录不能包含菜品或摄入量。")
+        if self.kind == "skipped" and self.photo_base64 is not None:
+            raise ValueError("未进食记录不能附带餐食照片。")
         return self
 
 

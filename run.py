@@ -1,4 +1,5 @@
 import argparse
+import os
 
 import uvicorn
 from scripts.local_services import start_if_managed
@@ -13,5 +14,8 @@ if __name__ == "__main__":
     if not 1 <= args.workers <= 16 or args.limit_concurrency < 1:
         parser.error("workers 应为 1 至 16，limit-concurrency 必须为正整数")
     start_if_managed()
+    # Embedded Chroma permits a single writer per persistent directory.
+    if args.workers > 1:
+        os.environ["FOOD_CHROMA_IN_MEMORY"] = "1"
     uvicorn.run("backend.api:create_app", factory=True, host=args.host, port=args.port,
                 workers=args.workers, limit_concurrency=args.limit_concurrency)
