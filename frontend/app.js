@@ -1,4 +1,4 @@
-import { $, escape, loginView, plannerView, planOutput, catalogView, profileView, recordsView, logForm, actualRecordForm, dishForm, recipeRow, usersView, roleForm, ROLES, quantityFactor, num } from "./views.js";
+import { $, escape, loginView, plannerView, planOutput, traceView, catalogView, profileView, recordsView, logForm, actualRecordForm, dishForm, recipeRow, usersView, roleForm, ROLES, quantityFactor, num } from "./views.js";
 
 const main = $("#content");
 const dialog = $("#dialog");
@@ -476,6 +476,17 @@ document.addEventListener("click", async (e) => {
       case "set-enabled":
         openDialog("修改账号状态", `<form id="set-enabled" data-id="${id}" data-enabled="${button.dataset.enabled}"><p>确认${button.dataset.enabled === "true" ? "启用" : "停用"}账号「${escape(value)}」？停用不会删除历史记录。</p><p class="error" role="alert"></p><button type="submit" class="button primary">确认</button></form>`);
         break;
+      case "plan-trace": {
+        const current = revision;
+        button.disabled = true;
+        try {
+          const trace = await api("/plans/" + id + "/trace");
+          if (current === revision && button.isConnected) openDialog("规划过程", traceView(trace));
+        } finally {
+          button.disabled = false;
+        }
+        break;
+      }
       case "open-plan":
         state.plan = await api("/plans/" + id);
         if (route() === "planner") await render(); else location.hash = "planner";

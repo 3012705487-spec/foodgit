@@ -2,7 +2,27 @@
 
 面向有日常饮食管理需求的用户，提供「填写画像 → 描述饮食需求 → 生成一日饮食方案 → 记录和修正实际摄入 → 查看统计」的本地课程设计原型。支持完整三餐与用户明确要求的部分餐次方案。空数据库启动后会初始化 300 道菜品、71 种食材和三个演示账号。
 
+## 本机双库运行与验收
+
+本工作目录已经迁移。直接运行 `python run.py`，启动器会复用运行中的项目数据库，或在缺少进程时启动本机实例。两个实例只监听本机，独立于系统的 3306 服务。退出应用后数据库继续运行。`.env` 和 `runtime/` 包含私有连接配置、凭据、备份及数据库文件，请勿分发。
+
+| 服务 | 端口和数据库 | 业务用途 |
+| --- | --- | --- |
+| MySQL 5.7.44 | 3307，food_sequence | 用户、配方、就餐、方案、餐次及文档投递与清理任务 |
+| MongoDB 8.0.40 | 27018，food_sequence.agent_runs | 保存工具调用和复核项，在“饮食记录 → 规划历史 → 规划过程”中查看 |
+
+1. 启动后访问 [健康检查](http://127.0.0.1:8000/api/health)，检查 sql_store 和 plan_store 显示 mysql、document_store 显示 mongodb，两个 databases 状态均为 ok。
+2. 创建一份方案，检查“规划历史”中的“查看方案”和“规划过程”。后者通过 GET /api/plans/{plan_id}/trace 按用户和方案编号读取 MongoDB。待同步时显示提示。MySQL 的 snapshot、payload 为表内 JSON 字段，分别用于读取快照与重新投递。
+3. 删除方案时清理对应执行文档，独立保留就餐记录。原 SQLite 文件、迁移前备份和图片仍保留在 runtime 目录。原管理员迁移为菜品管理员，另设用户管理员。
+4. 性能测试使用 food_bench_ 前缀的独立数据库。19 张 MySQL 基表共 230 万行，MongoDB 集合 10 万份文档。复验方法和合成样本随 output 目录的测试资料提供。不要向业务库导入性能数据。
+
+在其他 Windows 机器上使用本地托管模式时，准备 Python 3.12、MySQL 5.7.44（默认 D:/mysql/bin，可以用系统环境变量 FOOD_MYSQL_BIN 指定）和位于 runtime/services/mongodb/ 下的 MongoDB 8.0 mongod.exe。安装 requirements.txt 后，首次运行 `python scripts/setup_local_databases.py`。此脚本仅适用于空实例或默认路径下的旧 SQLite 应用。须先停止旧项目进程并确保两端口空闲。脚本备份原始数据后初始化带访问控制的实例，迁移数据并核对后切换本地配置。已完成迁移的项目无需重复执行。
+
 ## 更新日志
+
+### 双库运行与规划过程回查
+
+本次回归 73 项通过。业务流程测试组接入独立双库，部分单元测试使用 SQLite 或模拟响应。客户端测试包含 412 × 915 的手机视口。以下保留历史版本的测试范围。
 
 ### 管理员职责拆分与就餐明细
 
@@ -191,7 +211,8 @@ flowchart LR
   API --> Intake[实际记录新增、修改、删除]
   Intake --> SQL
   SQL --> Outbox[事务内保存待同步文档]
-  Outbox --> Docs[(本地文件或 MongoDB：执行文档)]
+  Outbox --> Docs[(MongoDB 执行文档)]
+  API -->|按用户和方案编号读取| Docs
   API --> SQL
 ```
 
@@ -206,7 +227,7 @@ flowchart LR
 | 实际饮食记录 | `backend/api.py`、`backend/models.py`、`backend/storage.py`、`backend/mysql.py` | 修改实际日期、餐次、菜品和用量；保存自定义餐食、估算及未进食状态，维护统计、数据归属与事务一致性 |
 | 用量换算与营养估算 | `backend/intake_estimate.py`、`backend/intent_client.py` | 常用单位、菜库/食材/熟食参考、可选 DeepSeek 模型估算与数据校验 |
 | MySQL 数据库 | `backend/schema_mysql.sql`、`backend/mysql.py`、`backend/storage.py` | 保存全部业务实体，使用手写参数化 SQL、InnoDB 事务、外键、多对多关联、营养视图和记餐统计触发器 |
-| 执行文档 | `backend/documents.py` | 将自然语言需求、解析条件、营养目标、工具调用、搜索统计和解释按方案 ID 保存到本地 JSON 或 MongoDB |
+| 执行文档 | `backend/documents.py` | 将自然语言需求、解析条件、营养目标、工具调用、搜索统计和解释按方案 ID 保存到 MongoDB 的 agent_runs 集合 |
 | 文档同步 | `backend/plan_service.py` | 关系库同一事务保存规划与同步任务，定时重试，执行文档按方案 ID 幂等写入 |
 
 MySQL 中主要数据表如下。
@@ -268,13 +289,15 @@ MySQL 中主要数据表如下。
 
 ## 新环境配置
 
+以下为自备服务的配置方法，仅在未使用本机托管模式时适用。请保持 FOOD_MANAGED_DATABASES=0，并配置真实的 FOOD_MONGO_URI 和 FOOD_MONGO_DATABASE 以运行双库。
+
 安装依赖，复制连接参数模板，再填写自己的数据库账号。程序会自动加载项目根目录的 `.env`，同名环境变量优先。MySQL 数据库需要提前创建，应用账号需要该库的建表、视图、触发器和业务读写权限。
 
 如果使用已有的 MySQL 5.7.8+／8.x 服务，直接在 `.env` 中填写连接参数。数据库名默认为 `food_sequence`。留空 `FOOD_MONGO_URI` 时，执行文档保存到 `runtime/agent_runs/`。
 
 如果只是课程测试，不需要保留以前的业务数据，可以选择本机已经安装的新 MySQL 服务（例如 MySQL 8.0）。新建空的数据库，给应用账号授权，并将 `.env` 中的主机、端口、账号、密码及数据库名改成该实例的真实信息。第一次运行应用会建表并初始化内置的 300 道菜品、71 种食材和演示账号，无须从旧库导入菜品。以前手动录入的菜品、用户记录、画像、历史规划属于旧实例的数据，不会自动带过去。若需要保留，先备份并迁移；不要为了升级代码删除现有库。
 
-注意：最新版本的自动化回归在 SQLite 和模拟连接池中完成，尚未对用户新安装的 MySQL 8.0 实例做连接和迁移实测，部署后应检查健康接口、菜库数量及新增记餐流程。
+外部 MySQL 8.x 配置需按部署环境单独验证。本项目本次实测使用 MySQL 5.7.44 和 MongoDB 8.0.40。
 
 ```powershell
 python -m venv .venv
@@ -291,9 +314,9 @@ docker compose up -d --wait mysql
 .\.venv\Scripts\python.exe run.py
 ```
 
-查看 [健康检查](http://127.0.0.1:8000/api/health)。使用 MySQL 和本地执行文档时，`sql_store` 为 `mysql`，`document_store` 为 `local`，两个存储状态均应为 `ok`。有 MongoDB 服务时，可以配置 `FOOD_MONGO_URI`，例如 `mongodb://127.0.0.1:27017`，启动对应服务后 `document_store` 会显示为 `mongodb`。
+检查 [服务状态](http://127.0.0.1:8000/api/health)，双库模式下应显示 mysql 和 mongodb。
 
-想先离线试用时，可在独立的试用目录中将 `FOOD_SQL_BACKEND` 设为 `sqlite` 并清空 `FOOD_MONGO_URI`。程序会创建 `runtime/food.sqlite3`，并导入同一份种子菜库。图片保存在 `runtime/images/`。
+仅需隔离的兼容测试时，可在独立目录中关闭托管模式，将 `FOOD_SQL_BACKEND` 设为 `sqlite` 并清空 `FOOD_MONGO_URI`。程序会创建 `runtime/food.sqlite3`，并导入同一份种子菜库。图片保存在 `runtime/images/`。
 
 `GET /api/plans/{plan_id}/trace` 使用登录后的 Bearer Token 读取当前用户的执行文档。文档待同步时返回 202，文档存储暂不可用时返回 503。
 
@@ -446,7 +469,7 @@ python scripts/benchmark.py --requests 100 --workers 4
 | 非 CRUD 核心业务、前后端分离、REST | 已实现 Agent、营养目标计算和约束搜索，前端通过 HTTP JSON 接口调用 |
 | 角色权限、分页、多对多 | 已实现普通用户、菜品管理员和用户管理员三种角色，按账号隔离业务数据，支持菜库和历史分页、配方关联表 |
 | 图片、汇总统计与交叉分析 | 已实现管理端图片上传、校验、缩放与重编码，以及近 7 天日期 × 餐次统计 |
-| 关系库与 NoSQL | 支持 MySQL 保存业务结果，Agent 文档可保存到本地或 MongoDB |
+| 关系库与 NoSQL | MySQL 保存业务结果，MongoDB 保存规划执行文档 |
 | 手写 SQL、触发器、数据库函数与存储过程 | MySQL 已使用手写 SQL、视图和触发器；自定义数据库函数、存储过程待后续实现 |
 | 分库分表、每分表 10 万条数据与性能测试 | 有小样本 HTTP 基线脚本；分库分表、大样本造数和正式压测待做 |
 | 国产数据库与操作系统 | 课件为建议项；本版使用 Windows、MySQL 和 MongoDB |

@@ -70,6 +70,20 @@ function visual(dish) {
     `<svg viewBox="0 0 36 36" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${glyph[dish.meal]}</svg>`}</div>`;
 }
 
+export function traceView(trace) {
+  if (trace.status === "pending") return "<p>规划过程正在同步，请稍后重新查看。</p>";
+  const steps = {interpret_request: "解析需求", calculate_targets: "计算营养目标",
+    plan_meals: "筛选组合", review_plan: "复核结果", explain_plan: "生成说明"};
+  const search = trace.search || {};
+  const checks = (trace.review || []).map(r =>
+    `<li><strong>${escape(r.scope)} · ${escape(r.rule)}</strong><br>${escape(r.actual)}${r.status === "met" ? "（已满足）" : r.status === "unmet" ? "（未满足）" : ""}</li>`);
+  return `<p>${escape(trace.message || "按画像规划")}</p>
+    <h3>执行步骤</h3><p>${(trace.tool_calls || []).map(s => escape(steps[s] || s)).join(" → ") || "未记录"}</p>
+    ${search.eligible_dishes != null && search.combinations != null ?
+      `<p class="caption">候选菜品 ${num(search.eligible_dishes)} 道，参与比较的组合 ${num(search.combinations)} 个。</p>` : ""}
+    <h3>逐项复核</h3>${checks.length ? `<ul class="explanation">${checks.join("")}</ul>` : "<p>本次没有单独的复核项。</p>"}`;
+}
+
 export function planOutput(plan) {
   if (!plan) return `<section class="card"><div class="sectionhead"><h2>本次饮食方案</h2><span class="badge">一日三餐</span></div>
     ${empty("你的三餐计划将在这里出现", "输入你今天想怎么吃，或选择一个示例开始。")}</section>`;
@@ -200,7 +214,7 @@ export function recordsView(records, stats, plans) {
     <tr><th>生成时间</th><th>需求</th><th>估算能量</th><th>操作</th></tr></thead><tbody>
     ${plans.items.map((p) => `<tr><td>${escape(new Date(p.created_at).toLocaleString("zh-CN", {hour12:false}))}</td>
       <td>${escape(p.request || "按画像规划")}</td><td>${num(p.totals.kcal)} kcal</td>
-      <td><button class="button" data-action="open-plan" data-id="${p.id}">查看方案</button> <button class="button plain danger" data-action="delete-plan" data-id="${p.id}" data-value="${escape(p.request || "按画像规划")}">删除</button></td></tr>`).join("")}
+      <td><button class="button" data-action="open-plan" data-id="${p.id}">查看方案</button> <button class="button plain" data-action="plan-trace" data-id="${p.id}">规划过程</button> <button class="button plain danger" data-action="delete-plan" data-id="${p.id}" data-value="${escape(p.request || "按画像规划")}">删除</button></td></tr>`).join("")}
     </tbody></table></div>${pages(plans, "plans")}` : empty("还没有生成的方案", "生成的饮食规划会自动保存。")}</section></div>`;
 }
 

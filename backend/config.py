@@ -17,7 +17,7 @@ class Settings:
     mysql_user: str = "food_app"
     mysql_password: str = field(default="", repr=False)
     mysql_database: str = "food_sequence"
-    mongo_uri: str | None = None
+    mongo_uri: str | None = field(default=None, repr=False)
     mongo_database: str = "food_sequence"
     deepseek_api_key: str = field(default="", repr=False)
     # All capacities are per server process; choose conservatively on a laptop.
@@ -44,6 +44,11 @@ class Settings:
     def load(cls):
         values = {**dotenv_values(ROOT / ".env"), **os.environ}
         mongo_uri = (values.get("FOOD_MONGO_URI") or "").strip()
+        if values.get("FOOD_MANAGED_DATABASES") == "1" and (
+            values.get("FOOD_SQL_BACKEND", "mysql") != "mysql"
+            or mongo_uri.lower() in {"", "none", "null", "off", "false"}
+        ):
+            raise ValueError("托管双库模式要求同时配置 MySQL 和 MongoDB。")
         return cls(
             sql_backend=values.get("FOOD_SQL_BACKEND", "mysql"),
             mysql_host=values.get("FOOD_MYSQL_HOST", "127.0.0.1"),

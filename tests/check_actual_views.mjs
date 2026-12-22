@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { planOutput, recordsView, actualRecordForm, loginView, logForm, quantityFactor,
+import { planOutput, traceView, recordsView, actualRecordForm, loginView, logForm, quantityFactor,
   catalogView, usersView, roleForm } from "../frontend/views.js";
 
 const nutrients = { kcal: 600, protein: 25, carbs: 70, fat: 20 };
@@ -13,6 +13,11 @@ const common = { status: "matched", meals, totals: nutrients, targets: { ranges:
   intent: { interpreter: "deepseek", semantic_diagnostics: { state: "ok" } },
 };
 const normal = planOutput(common);
+const trace = traceView({message:"<img>", tool_calls:["plan_meals","review_plan"], search:common.search,
+  review:[{scope:"晚餐",rule:"省略",actual:"<script>",status:"met"}]});
+assert.ok(trace.includes("筛选组合 → 复核结果") && trace.includes("已满足") && trace.includes("300 道"));
+assert.ok(trace.includes("&lt;img&gt;") && !trace.includes("<script>"));
+assert.ok(traceView({status:"pending"}).includes("正在同步"));
 assert.ok(normal.includes("营养区间达标"));
 assert.equal((normal.match(/data-action="log-plan"/g) || []).length, 3);
 const partial = planOutput({...common, status: "partial", skipped_meals: ["breakfast"], meals: meals.slice(1)});

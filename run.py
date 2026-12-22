@@ -1,6 +1,7 @@
 import argparse
 
 import uvicorn
+from scripts.local_services import start_if_managed
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="食序 · 本地饮食规划原型")
@@ -11,5 +12,6 @@ if __name__ == "__main__":
     args = parser.parse_args()
     if not 1 <= args.workers <= 16 or args.limit_concurrency < 1:
         parser.error("workers 应为 1 至 16，limit-concurrency 必须为正整数")
+    start_if_managed()
     uvicorn.run("backend.api:create_app", factory=True, host=args.host, port=args.port,
                 workers=args.workers, limit_concurrency=args.limit_concurrency)
