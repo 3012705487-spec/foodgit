@@ -5,7 +5,7 @@ import re
 from .intents import (
     DietIntent, FoodVocabulary, MEAL_MARKERS, MealIntent, NO_ALLERGY, NutrientRequest, PREFERENCE_FLAGS, SELECTOR_FIELDS,
     clause_context, SemanticChoice, DAY_SCOPE,
-    UnresolvedCondition, interpret_locally, strip_lead_in,
+    UnresolvedCondition, interpret_locally, strip_lead_in, apply_food_or_recipe,
 )
 from .nutrition import LABELS, apply_requested_ranges, calculate_targets
 from .dish_search import eligible, meal_scope
@@ -21,7 +21,6 @@ from .semantic_policy import (
     ACTION_CUE, REQUEST_CUE, CLINICAL_CUE, MILD, OIL, TEXTURE, literal_hard_request, ordinary_preference, culinary_attributes,
 )
 
-SCOPE_CUE = re.compile(r"全天|全日|每天|一天|日总|三餐都|所有餐次")
 MULTI_DAY = re.compile(r"(?:安排|规划|制定|生成|做|给(?:我)?)(?:一份|个|一下)?(?:接下来|未来|连续)?(?:[2-9]|十|两|二|三|四|五|六|七|八|九)天")
 
 
@@ -244,12 +243,14 @@ def decide_clause(text, answer, foods, recipes, scope_hint=None):
     if strict and any(
             name not in foods.ids for _, prefs in each_scope(local) for name in prefs.exclude):
         return local, "unresolved", "local"
+    if certain and strict and (answer is None or answer.status != "applied"):
+        return local, "applied", "local"
     if answer and answer.intent is not None and answer.status != "context":
         candidate = safe_model_preferences(answer.intent, text, recipes, scope_hint)
         candidate.skip_meal = False
         for scope, prefs in candidate.meals.items():
             prefs.skip_meal = bool(local.meals.get(scope) and local.meals[scope].skip_meal)
-        scoped = bool(scope_hint or MEAL_MARKERS.search(text) or SCOPE_CUE.search(text) or re.search(r"过敏|不耐受", text))
+        scoped = True  # An unqualified literal restriction is also scope-sensitive (whole day).
         local_facts = hard_facts(local, scoped=scoped, foods=foods, recipes=recipes)
         candidate_facts = hard_facts(candidate, scoped=scoped, foods=foods, recipes=recipes)
         if certain and local_facts != candidate_facts:
@@ -335,9 +336,33 @@ def reconcile_request(clauses, answers, local, foods, recipes):
     coverage = []
     active_sources = set()
     active_meal = None
+    exclusion_scope = None
     for index, text in enumerate(clauses, 1):
         scope_hint, active_meal = clause_context(text, active_meal)
-        selected, status, source = decide_clause(text, answers.get(index), foods, recipes, scope_hint)
+        continued = MealIntent()
+        literal_list = re.sub(r"^(?:还有|以及|和|跟|及|与)\s*", "", text.strip())
+        if (exclusion_scope is not None and not MEAL_MARKERS.search(text) and not DAY_SCOPE.search(text)
+                and apply_food_or_recipe(continued, "exclude", literal_list, foods, recipes)):
+            # "不吃葱，姜，蒜" is one exclusion list, never independent positive wishes.
+            selected = DietIntent(**continued.model_dump()) if exclusion_scope == "day" else DietIntent(meals={exclusion_scope: continued})
+            status, source = "applied", "local"
+            active_meal = None if exclusion_scope == "day" else exclusion_scope
+        else:
+            selected, status, source = decide_clause(text, answers.get(index), foods, recipes, scope_hint)
+            # A short, otherwise unrecognized item immediately following a literal
+            # exclusion may be an unlisted ingredient ("不吃葱，紫苏"). Do not turn
+            # it into harmless context or tell the user that the restriction met.
+            if (exclusion_scope is not None and re.fullmatch(r"[\u3400-\u9fff]{1,6}", literal_list)
+                    and not REQUEST_CUE.search(text) and not MEAL_MARKERS.search(text)
+                    and not re.match(r"我|他|她|今天|明天|后天|最近|现在|因为|谢谢|感觉|好吧|可以|没事", literal_list)
+                    and interpret_locally(literal_list, foods, recipes).clarify
+                    and not any(prefs.exclude or prefs.exclude_dishes for _, prefs in each_scope(selected))):
+                selected = DietIntent(unresolved=[UnresolvedCondition(
+                    text=literal_list[:140], reason="missing_data", required=True)])
+                status, source = "unresolved", "local"
+        scopes_with_exclusions = [scope for scope, prefs in each_scope(selected)
+                                  if prefs.exclude or prefs.exclude_dishes]
+        exclusion_scope = scopes_with_exclusions[0] if len(scopes_with_exclusions) == 1 else None
         # Treat the latest explicit taste or target as the current preference.
         result = combined_intent(selected, result)
         coverage.append({
@@ -350,13 +375,13 @@ def reconcile_request(clauses, answers, local, foods, recipes):
     # A verified exclusion list can continue after a comma. Retain that protection
     # without copying numeric requirements into a different meal scope.
     result_scopes = dict(each_scope(result))
-    resolved_food_exclusions = {
-        key for prefs in result_scopes.values() for name in prefs.exclude for key in foods.ids.get(name, ())
-    }
-    resolved_recipe_exclusions = {
-        key for prefs in result_scopes.values() for name in prefs.exclude_dishes for key in recipes.ids.get(name, ())
-    }
     for scope, prefs in each_scope(local):
+        # Compare the same scope only. A breakfast-only exclusion cannot stand in
+        # for a day-wide exclusion, or for the same exclusion at dinner.
+        existing = result_scopes.get(scope, MealIntent())
+        global_prefs = result if scope != "day" else MealIntent()
+        resolved_food_exclusions = {key for name in existing.exclude + global_prefs.exclude for key in foods.ids.get(name, ())}
+        resolved_recipe_exclusions = {key for name in existing.exclude_dishes + global_prefs.exclude_dishes for key in recipes.ids.get(name, ())}
         names = [name for name in prefs.exclude if foods.ids.get(name, set()) - resolved_food_exclusions]
         dishes = [name for name in prefs.exclude_dishes if recipes.ids.get(name, set()) - resolved_recipe_exclusions]
         if not (names or dishes):
@@ -541,21 +566,18 @@ def interpret(message, profile, ingredients, request, client=None, *, catalog=()
         meal: compile_preferences(prefs, vocabulary, recipes, unknown, notes, scope=meal)
         for meal, prefs in parsed.meals.items()
     }
+    registered_ingredient_ids = {i["id"] for dish in catalog for i in dish["ingredients"]}
+    unused_exclusions = {key for prefs in (intent, *intent["meals"].values())
+                         for key in prefs["excluded_ids"] if key not in registered_ingredient_ids}
+    if unused_exclusions:
+        notes.append("当前菜库配方未登记：" + "、".join(vocabulary.names[key] for key in sorted(unused_exclusions))
+                     + "。已保留排除条件；核对仅针对菜库登记的配方。")
     # Explicit meal-local food desires are optimized individually, not as a daily union.
     for meal, prefs in intent["meals"].items():
         prefs["explicit_food_preferences"] = prefs["prefer"]
     if unknown:
         terms = "；".join(part[:140] for part in list(dict.fromkeys(unknown))[:5])
         message = f"这次还无法规划。请确认以下条件：{terms}。"
-        if source == "local_fallback":
-            state = diagnostic.get("state")
-            code = diagnostic.get("http_status")
-            prefix = f"DeepSeek HTTP {code}；已尝试本地解析。" if code else (
-                "DeepSeek 连接超时或失败；已尝试本地解析。" if state in {"timeout", "network_error"}
-                else "DeepSeek 暂未返回可用的解析结果。")
-            message = prefix + message
-        elif source == "deepseek" and parsed.clarify:
-            message = "DeepSeek 返回了需要确认的内容。" + message
         raise Invalid(message)
 
     diet = intent["diet"] or ("vegetarian" if request["vegetarian"] else None)

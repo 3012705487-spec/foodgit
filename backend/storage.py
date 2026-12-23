@@ -397,12 +397,14 @@ class Store:
             (user_id, eaten_on, meal, manual_id)).fetchone():
             raise Invalid("该日该餐已标记未进食，请先修改或删除该标记，再记录食物。")
 
-    def records(self, user_id, page, size):
+    def records(self, user_id, page, size, eaten_on=None):
+        date_filter = " AND eaten_on=?" if eaten_on is not None else ""
+        params = (user_id, eaten_on) if eaten_on is not None else (user_id,)
         with self.connection() as db:
-            count = sum(db.execute(f"SELECT count(*) AS total FROM {table} WHERE user_id=?", (user_id,)).fetchone()["total"]
+            count = sum(db.execute(f"SELECT count(*) AS total FROM {table} WHERE user_id=?{date_filter}", params).fetchone()["total"]
                         for table in ("intake_records", "manual_intake_records"))
             rows = db.execute(
-                """SELECT * FROM (
+                f"""SELECT * FROM (
                    SELECT r.id, r.dish_id, r.dish_name, r.eaten_on, r.meal, r.portions,
                           COALESCE(w.grams, n.grams * r.portions) AS grams, r.kcal, r.protein, r.carbs, r.fat,
                           'catalog' AS record_source, 'catalog' AS record_kind, NULL AS amount_note, a.quantity,
@@ -410,13 +412,13 @@ class Store:
                    FROM intake_records r JOIN dish_nutrition n ON n.dish_id=r.dish_id
                    LEFT JOIN intake_record_weights w ON w.record_id=r.id
                    LEFT JOIN catalog_intake_amounts a ON a.record_id=r.id
-                   WHERE r.user_id=?
+                   WHERE r.user_id=?{" AND r.eaten_on=?" if eaten_on is not None else ""}
                    UNION ALL
                    SELECT m.id, NULL, m.dish_name, m.eaten_on, m.meal, NULL, m.grams, m.kcal, m.protein, m.carbs, m.fat,
                           'manual', m.record_kind, m.amount_note, NULL, e.metadata, m.photo IS NOT NULL
-                   FROM manual_intake_records m LEFT JOIN manual_intake_estimates e ON e.record_id=m.id WHERE m.user_id=?
+                   FROM manual_intake_records m LEFT JOIN manual_intake_estimates e ON e.record_id=m.id WHERE m.user_id=?{" AND m.eaten_on=?" if eaten_on is not None else ""}
                    ) AS actual_records ORDER BY eaten_on DESC, id DESC, record_source LIMIT ? OFFSET ?""",
-                (user_id, user_id, size, (page - 1) * size),
+                (*params, *params, size, (page - 1) * size),
             )
             result = []
             for row in rows:

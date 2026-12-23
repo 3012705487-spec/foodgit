@@ -112,6 +112,13 @@ FOOD_GROUPS = [
     (("粮食", "谷物", "主食"), ("grain",), ()),
     (("米饭", "米类"), (), ("大米饭", "糙米饭", "紫米饭", "糯米饭")),
     (("玉米", "玉米类"), (), ("玉米粒", "玉米面", "玉米油")),
+    (("葱", "大葱", "小葱", "香葱", "葱花", "葱段", "葱白", "葱丝", "葱末"), (),
+     ("葱", "大葱", "小葱", "香葱", "葱花", "葱段", "葱白", "葱丝", "葱末")),
+    (("姜", "生姜", "老姜", "鲜姜", "姜片", "姜丝", "姜末", "姜汁"), (),
+     ("姜", "生姜", "老姜", "鲜姜", "姜片", "姜丝", "姜末", "姜汁")),
+    (("蒜", "大蒜", "蒜头", "蒜瓣", "蒜末", "蒜泥", "蒜片"), (),
+     ("蒜", "大蒜", "蒜头", "蒜瓣", "蒜末", "蒜泥", "蒜片")),
+    (("香菜", "芫荽"), (), ("香菜", "芫荽")),
 ]
 FOOD_ALIASES = {
     "牛奶": "低脂牛奶", "纯牛奶": "低脂牛奶", "鲜奶": "低脂牛奶",
@@ -129,19 +136,25 @@ class FoodVocabulary:
         for aliases, categories, names in FOOD_GROUPS:
             matches = {item["id"] for item in ingredients if item["category"] in categories or item["name"] in names}
             for alias in aliases:
-                self.ids[alias] = matches | self.ids.get(alias, set())
+                if matches:
+                    self.ids[alias] = matches | self.ids.get(alias, set())
         for alias, name in FOOD_ALIASES.items():
-            self.ids[alias] = self.ids.get(alias, set()) | self.ids.get(name, set())
+            if self.ids.get(name):
+                self.ids[alias] = self.ids.get(alias, set()) | self.ids[name]
+        for group, parts in (("葱姜", ("葱", "姜")), ("葱姜蒜", ("葱", "姜", "蒜")),
+                             ("葱蒜", ("葱", "蒜")), ("姜蒜", ("姜", "蒜"))):
+            if all(self.ids.get(part) for part in parts):
+                self.ids[group] = self.ids.get(group, set()) | set().union(*(self.ids[part] for part in parts))
         self.concatenated = re.compile("|".join(map(re.escape, sorted(self.ids, key=len, reverse=True))))
 
     def split(self, text):
         text = text.strip()
         if text in self.ids:
             return [text]
-        parts = re.split(r"[,、/]|和|跟|以及|还有|及|与|或者|或", text)
+        parts = re.split(r"[,、/\s]+|以及|还有|或者|和|跟|及|与|或", text)
         if len(parts) > 1:
             return [name for part in parts if part.strip() for name in self.split(part)]
-        text = re.sub(r"^(?:所有(?:的)?|任何(?:的)?|含有?)|(?:之类(?:的)?|这类食材|这一类|等(?:食材)?|类食材)$", "", text.strip())
+        text = re.sub(r"^(?:所有(?:的)?|任何(?:的)?|含有?|带有?|加了|放了)|(?:之类(?:的)?|这类食材|这一类|等(?:食材)?|类食材)$", "", text.strip())
         if text in self.ids:
             return [text]
         matches = self.concatenated.findall(text)
@@ -238,7 +251,7 @@ OPTIONS = {
     "high_protein": r"高蛋白(?:质)?|蛋白质?(?:多|高)|多(?:吃|点|摄入)?(?:一些)?蛋白质?|补充蛋白质?",
     "low_carb": r"低碳(?:水)?|(?:少(?:吃|来)?(?:点|些|一些)?|控制)(?:碳水(?:化合物)?|主食)|(?:碳水(?:化合物)?|主食)少(?:来|吃)?",
     "low_fat": r"低脂(?:肪)?|少(?:吃|摄入)?脂肪|脂肪少",
-    "more_variety": r"换(?:换|个)?口味|换着吃|多样(?:化)?|避免重复|别(?:再|总|老)吃一样的|不想重复(?:吃)?",
+    "more_variety": r"换(?:换|个)?口味|换着吃|多样(?:化)?|避免重复|不要重复(?:吃)?|不要总吃一样的|别重复(?:吃)?|别(?:再|总|老)吃一样的|不想重复(?:吃)?",
 }
 PORTION_WORDS = {
     "smaller": r"(?:吃|来|要)?(?:个|一份)?(?:小份|少(?:吃|要)?(?:一点|一些|点|些))|(?:份量|分量)小(?:一点|点|些)?",
@@ -294,12 +307,15 @@ LEAD_IN = re.compile(
     r"|想(?:要|让|把)?|希望(?:能|可以)?|打算|计划|采用|来份|给份|做成|安排个)\s*"
 )
 TRAILING = re.compile(r"(?:一点儿?|一些|为主|点儿?|些|点|吗|吧|啦|呢|谢谢|就行|就好|可以吗|行不行|的话)$")
-FOOD_TRAILING = re.compile(r"(?:的(?:菜|食物|东西)|即可|可以吗|就行|就好|最好|吧|吗)$")
+FOOD_TRAILING = re.compile(r"(?:的(?:菜品|饭菜|餐食|菜|食物|东西)|即可|可以吗|就行|就好|最好|吧|吗)$")
 NEGATION = re.compile(
-    r"^(?:不要(?:再)?(?:吃|喝|放|加入?|用|有|出现|包含)?|不(?:太)?(?:能|想|爱|喜欢)?(?:吃|喝|放|加入?|碰|含|用)"
-    r"|不能有|不会吃|别(?:吃|喝|放|加入?|碰|用|安排|有)|避免(?:吃|摄入)?|避开|忌口|忌食|忌|无|去掉|排除)[:\s]*"
+    r"^(?:不要(?:再)?(?:吃|喝|放|添加|加入?|用|有|出现|包含|含有?)?"
+    r"|不(?:太)?(?:能|想|爱|喜欢|可以|允许|许)?(?:食用|吃|喝|放|添加|加入?|碰|含有?|用|出现|接触|有|带)"
+    r"|不可(?:食用|吃|出现|含有?|放|添加|加入?|接触)|不得(?:食用|吃|出现|含有?|放|添加|加入?|接触)"
+    r"|不会吃|别(?:食用|吃|喝|放|添加|加入?|碰|用|安排|有|出现|含有?|接触)"
+    r"|(?:严禁|禁止)(?:食用|吃|喝|放|添加|加入?|接触|含有?|出现)?|禁食|避免(?:吃|摄入)?|避开|忌口|忌食|忌|无|去掉|排除)[:\s]*"
 )
-NEGATION_SUFFIX = re.compile(r"(?:我)?(?:一概|都|也)?(?:吃不了|不能吃|不想吃|不吃|不要(?:加|放)?|别(?:加|放)|不能碰)$")
+NEGATION_SUFFIX = re.compile(r"(?:我)?(?:一概|都|也)?(?:吃不了|不能吃|不想吃|不吃|不可以吃|不要(?:加|放)?|别(?:加|放)|不能碰|不能出现)$")
 REQUIRED = re.compile(r"^(?:必需|必须|一定(?:得|要)|至少(?:有)?一餐(?:要|得)?|需要有|要有)(?:安排|吃到?|喝|加|有)?(?:一点|一种)?")
 PREFERRED = re.compile(
     r"^(?:想要|更想|想|喜欢|优先|最好(?:能|是)?|多(?:吃|安排|加|来)|能吃到|可以(?:安排|加|吃)?"
@@ -379,7 +395,7 @@ def apply_food_or_recipe(prefs, field, text, vocabulary, recipes, *, allow_unkno
     if text in recipes.ids and text not in vocabulary.ids:
         getattr(prefs, field + "_dishes").append(text)
         return True
-    terms = re.split(r"[,、/]|以及|还有|和|及|与|或者|或", text)
+    terms = re.split(r"[,、/\s]+|以及|还有|或者|和|跟|及|与|或", text)
     if not terms or not all(term.strip() for term in terms):
         return False
     foods, dishes = [], []
@@ -518,7 +534,7 @@ def inherited_scope(text, previous):
         return None
     # An unqualified standing exclusion is conservative: treat it as whole-day.
     # Preparation phrasing such as "别放" may naturally continue a named meal.
-    if re.search(r"忌口|不能(?:吃|碰)|不吃|排除|避开", text) and not re.search(r"这[餐顿]|这碗|这一餐", text):
+    if re.search(r"忌口|不能(?:吃|碰)|不(?:想)?吃|排除|避开", text) and not re.search(r"这[餐顿]|这碗|这一餐", text):
         return None
     return previous
 

@@ -96,3 +96,18 @@ for (const [role, label] of Object.entries(roles)) {
     assert.equal(editor.includes(`value="${candidate}"`), candidate !== role);
 }
 console.log("Frontend rendering checks passed.");
+const { recordDayView } = await import("../frontend/views.js");
+const day = recordDayView({items:[withPhoto,skipped],total:2,page:1,size:12},
+  {...stats, records:2}, record.eaten_on, record.eaten_on);
+for (const marker of ['href="#records"', 'class="card day-meal"', 'id="record-date"', 'data-meal="lunch"',
+  'data-action="view-photo"', 'data-action="edit-record"', 'data-action="delete-record"', 'meal-thumb', '半碗', '未进食'])
+  assert.ok(day.includes(marker), marker);
+assert.ok(!day.includes("<script>"));
+assert.ok(rows.includes('href="#records/'+record.eaten_on+'"'));
+assert.ok(photoRows.includes("responsive-table records-table"));
+const dated = actualRecordForm([], "2026-12-23", null, "lunch", "custom", "2026-12-18");
+assert.ok(dated.includes('name="eaten_on" type="date" value="2026-12-18" max="2026-12-23"'));
+assert.ok(dated.includes('value="lunch" selected'));
+const imgDish = {...dish, ingredients:[], image_url:"/images/dish-1.jpg"};
+assert.ok(catalogView({user:{role:"member"},filter:{}},{...dishes,items:[imgDish]}).includes('class="image-open" data-action="view-photo"'));
+console.log("Mobile date, record card and image markup checks passed.");

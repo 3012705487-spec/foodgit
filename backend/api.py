@@ -406,8 +406,10 @@ def create_app(data_dir=None, settings=None):
         return document
 
     @app.get("/api/records")
-    def records(user=Depends(member), page: PAGE = 1, size: SIZE = 8):
-        rows, total = store.records(user["id"], page, size)
+    def records(user=Depends(member), page: PAGE = 1, size: SIZE = 8, eaten_on: date | None = None):
+        if eaten_on is not None and eaten_on > date.today():
+            raise Invalid("不能查看未来的就餐日期。")
+        rows, total = store.records(user["id"], page, size, eaten_on.isoformat() if eaten_on else None)
         return paginated(rows, total, page, size)
 
     @app.post("/api/records", status_code=201)
@@ -445,8 +447,10 @@ def create_app(data_dir=None, settings=None):
             raise HTTPException(404, "记录不存在。")
 
     @app.get("/api/stats")
-    def stats(user=Depends(member), days: int = Query(7, ge=1, le=30)):
-        return dashboard_stats(store, user["id"], date.today(), days)
+    def stats(user=Depends(member), days: int = Query(7, ge=1, le=30), end: date | None = None):
+        if end is not None and end > date.today():
+            raise Invalid("不能查看未来的就餐日期。")
+        return dashboard_stats(store, user["id"], end or date.today(), days)
 
     app.mount("/images", StaticFiles(directory=images, check_dir=False), name="images")
     app.mount("/", StaticFiles(directory=ROOT / "frontend", html=True), name="frontend")

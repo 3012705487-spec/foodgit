@@ -22,6 +22,10 @@ INGREDIENTS = [
     ("杏鲍菇", "vegetable", 2.2, 6, 0.4), ("生菜", "vegetable", 1.4, 2.9, 0.2),
     ("去皮鸡腿肉", "meat", 25, 0, 8), ("瘦猪里脊", "meat", 27, 0, 7),
     ("鳕鱼", "seafood", 23, 0, 1), ("甘蓝", "vegetable", 1.3, 6, 0.1),
+    # Optional seasonings for new recipes/explicit exclusions. Approximate classroom
+    # ingredient values; do not silently alter any existing recipe or snapshot.
+    ("葱", "vegetable", 1.5, 7, 0.2), ("姜", "vegetable", 1.8, 18, 0.8),
+    ("蒜", "vegetable", 6, 33, 0.5), ("香菜", "vegetable", 2, 4, 0.5),
 ]
 
 # The first 24 entries use eight disjoint sets of ingredients, each with

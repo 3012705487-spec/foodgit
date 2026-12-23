@@ -1,4 +1,4 @@
-import { $, escape, loginView, plannerView, planOutput, traceView, catalogView, profileView, recordsView, logForm, actualRecordForm, dishForm, recipeRow, usersView, roleForm, ROLES, quantityFactor, num } from "./views.js";
+import { $, escape, loginView, plannerView, planOutput, traceView, catalogView, profileView, recordsView, recordDayView, logForm, actualRecordForm, dishForm, recipeRow, usersView, roleForm, ROLES, quantityFactor, num } from "./views.js?v=20261223-review1";
 
 const main = $("#content");
 const dialog = $("#dialog");
@@ -9,7 +9,7 @@ const navigation = {
 };
 const state = {
   user: null, token: sessionStorage.getItem("shixu-token"),
-  pages: { catalog: 1, records: 1, plans: 1, users: 1 }, userFilter: "",
+  pages: { catalog: 1, records: 1, dayRecords: 1, plans: 1, users: 1 }, recordDay: "", userFilter: "",
   filter: { q: "", meal: "" },
   ingredients: [], catalog: [], recordItems: [], plan: null, today: "",
   draft: { message: "", vegetarian: false, exclude: [] },
@@ -47,8 +47,12 @@ async function api(path, {method = "GET", data} = {}) {
   return json;
 }
 
+function dateRoute() {
+  return /^#records\/(\d{4}-\d{2}-\d{2})$/.exec(location.hash)?.[1] || "";
+}
+
 function route() {
-  const page = location.hash.slice(1);
+  const page = state.user?.role === "member" && dateRoute() ? "records" : location.hash.slice(1);
   const allowed = Object.keys(navigation[state.user.role]);
   return allowed.includes(page) ? page : allowed[0];
 }
@@ -56,7 +60,7 @@ function route() {
 function clearSession() {
   sessionStorage.removeItem("shixu-token");
   Object.assign(state, { user: null, token: null, profile: null, targets: null, ingredients: [], catalog: [], recordItems: [], plan: null,
-    pages: { catalog: 1, records: 1, plans: 1, users: 1 }, userFilter: "", filter: { q: "", meal: "" },
+    pages: { catalog: 1, records: 1, dayRecords: 1, plans: 1, users: 1 }, recordDay: "", userFilter: "", filter: { q: "", meal: "" },
     draft: { message: "", vegetarian: false, exclude: [] },
   });
   if (dialog.open) dialog.close();
@@ -65,16 +69,25 @@ function clearSession() {
 
 function showLogin() {
   ++revision;
+  document.body.dataset.role = "guest";
   $("#navigation").hidden = true;
   $("#account").textContent = "";
   main.innerHTML = loginView(location.hash === "#register");
 }
 
+const navIcons = {
+  planner: '<path d="M5 3v7m4-7v7M5 7h4M7 10v11m9-18c-3 2-4 6-4 10h4v8"/>',
+  catalog: '<rect x="3" y="4" width="7" height="7" rx="2"/><rect x="14" y="4" width="7" height="7" rx="2"/><rect x="3" y="15" width="7" height="7" rx="2"/><rect x="14" y="15" width="7" height="7" rx="2"/>',
+  records: '<rect x="4" y="4" width="16" height="18" rx="2"/><path d="M8 2v5m8-5v5M4 10h16m-12 5h3m2 0h3m-8 4h3"/>',
+  profile: '<circle cx="12" cy="8" r="4"/><path d="M4 21v-2a8 8 0 0 1 16 0v2"/>',
+  users: '<circle cx="9" cy="8" r="3.5"/><path d="M2 21v-2a7 7 0 0 1 14 0v2m1-17a3.5 3.5 0 0 1 0 7m2 3a5 5 0 0 1 3 5v2"/>',
+};
 function renderTop(page) {
+  document.body.dataset.role = state.user.role;
   $("#navigation").hidden = false;
   const links = navigation[state.user.role];
   $(".brand").href = "#" + Object.keys(links)[0];
-  $("#navigation").innerHTML = Object.entries(links).map(([id, label]) => `<a href="#${id}">${label}</a>`).join("");
+  $("#navigation").innerHTML = Object.entries(links).map(([id, label]) => `<a href="#${id}"><svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${navIcons[id]}</svg><span>${label}</span></a>`).join("");
   [...$("#navigation").querySelectorAll("a")].forEach((a) => {
     if (a.hash === "#" + page) a.setAttribute("aria-current", "page");
     else a.removeAttribute("aria-current");
@@ -114,7 +127,11 @@ async function render() {
   if (!state.user) { showLogin(); return; }
   const current = ++revision;
   const page = route();
-  if (location.hash !== "#" + page) history.replaceState(null, "", "#" + page);
+  const day = page === "records" ? dateRoute() : "";
+  const targetHash = day ? "#records/" + day : "#" + page;
+  if (location.hash !== targetHash) history.replaceState(null, "", targetHash);
+  if (state.recordDay !== day) state.pages.dayRecords = 1;
+  state.recordDay = day;
   renderTop(page);
   main.innerHTML = '<p class="loading" role="status">正在读取数据…</p>';
   try {
@@ -134,7 +151,14 @@ async function render() {
       if (current !== revision) return;
       html = usersView(state, data);
     }
-    if (page === "records") {
+    if (page === "records" && day) {
+      const query = new URLSearchParams({page: state.pages.dayRecords, eaten_on: day, size: 12});
+      const [records, stats] = await Promise.all([api("/records?" + query), api("/stats?" + new URLSearchParams({days: 1, end: day}))]);
+      if (current !== revision) return;
+      if (records.page > 1 && !records.items.length) { state.pages.dayRecords--; return render(); }
+      state.recordItems = records.items;
+      html = recordDayView(records, stats, day, state.today);
+    } else if (page === "records") {
       const [records, stats, plans] = await Promise.all([
         api("/records?page=" + state.pages.records), api("/stats"), api("/plans?page=" + state.pages.plans),
       ]);
@@ -155,10 +179,12 @@ async function render() {
   }
 }
 
-function openDialog(title, html) {
-  dialog.innerHTML = `<div class="sectionhead"><h2 id="dialog-title">${escape(title)}</h2>
+function openDialog(title, html, photo = false) {
+  dialog.classList.toggle("photo-dialog", photo);
+  dialog.innerHTML = `<div class="sectionhead dialog-header"><h2 id="dialog-title">${escape(title)}</h2>
     <button class="button plain" data-action="close" aria-label="关闭">×</button></div>${html}`;
-  dialog.showModal();
+  if (!dialog.open) dialog.showModal();
+  dialog.scrollTop = 0;
   loadRecordPhotos(dialog);
 }
 
@@ -176,7 +202,7 @@ function loadRecordPhotos(container) {
     const {id, source} = img.dataset;
     api(`/records/${id}/photo?source=${encodeURIComponent(source)}`).then(asDataUrl).then(url => {
       if (img.isConnected && img.hasAttribute("data-record-photo")) img.src = url;
-    }).catch(() => { img.alt = "照片暂不可用"; });
+    }).catch(() => { if (img.isConnected) { img.alt = "照片暂不可用"; img.closest(".meal-thumb")?.classList.add("photo-unavailable"); } });
   }
 }
 
@@ -233,12 +259,33 @@ async function openActualRecord(record = null, meal = "breakfast", kind = "custo
     catalog.push(...result.items);
   } while (catalog.length < result.total && result.items.length);
   if (revision !== current || state.token !== token) return;
-  openDialog(record ? "修改就餐记录" : "自定义记餐", actualRecordForm(catalog, state.today, record, meal, kind));
+  openDialog(record ? "修改就餐记录" : "自定义记餐", actualRecordForm(catalog, state.today, record, meal, kind, state.recordDay || state.today));
   updateActualFields($("#actual-record", dialog));
 }
 
 document.addEventListener("change", async (e) => {
   const form = e.target.form;
+  if (form && ["dish_photo", "photo"].includes(e.target.name)) {
+    const input = e.target, file = input.files[0];
+    const preview = $("[data-upload-preview]", form);
+    if (!preview) return;
+    if (!file) { preview.hidden = true; $("img", preview).removeAttribute("src"); return; }
+    try {
+      if (file.size > 5 * 1024 * 1024) throw new Error("图片不能超过 5 MB。");
+      if (!["image/jpeg", "image/png", "image/webp"].includes(file.type)) throw new Error("请选择 JPG、PNG 或 WebP 图片。");
+      const url = await asDataUrl(file);
+      if (input.files[0] !== file || !preview.isConnected) return;
+      $("img", preview).src = url;
+      preview.hidden = false;
+      $(".error", form).textContent = "";
+    } catch (error) {
+      input.value = "";
+      preview.hidden = true;
+      $("img", preview).removeAttribute("src");
+      $(".error", form).textContent = error.message;
+    }
+    return;
+  }
   if (e.target.name === "meal_photo") {
     const input = e.target, file = input.files[0];
     const preview = $("[data-photo-preview]", form);
@@ -250,7 +297,7 @@ document.addEventListener("change", async (e) => {
         throw new Error("请选择 JPG、PNG 或 WebP 照片。");
       }
       const url = await asDataUrl(file);
-      if (input.files[0] !== file) return;
+      if (input.files[0] !== file || !preview.isConnected) return;
       img.removeAttribute("data-record-photo");
       img.src = url;
       preview.hidden = false;
@@ -338,10 +385,17 @@ document.addEventListener("submit", async (e) => {
         const result = await api("/plans", {method: "POST", data: state.draft});
         if (state.token !== token) break;
         state.plan = result;
-        if ($("#plan-output")) $("#plan-output").innerHTML = planOutput(result);
+        if ($("#plan-output")) {
+          $("#plan-output").innerHTML = planOutput(result);
+          if (matchMedia("(max-width: 760px)").matches) $("#plan-output").scrollIntoView({block: "start", behavior: "smooth"});
+        }
         notice("方案已生成，并保存到规划历史");
         break;
       }
+      case "record-date":
+        if (data.eaten_on === state.recordDay) await render();
+        else location.hash = "records/" + data.eaten_on;
+        break;
       case "profile":
         for (const key of ["age", "height_cm", "weight_kg"]) data[key] = Number(data[key]);
         delete data.exclude;
@@ -391,7 +445,10 @@ document.addEventListener("submit", async (e) => {
           {method: editing ? "PUT" : "POST", data: payload});
         dialog.close();
         if (route() === "records") {
-          if (!editing) state.pages.records = 1;
+          if (!editing) {
+            state.pages.records = 1;
+            state.pages.dayRecords = 1;
+          }
           await render();
         }
         notice((editing ? "就餐记录已修改" : "就餐记录已保存") + (saved.estimate ? " · 含参考估算" : ""));
@@ -515,8 +572,8 @@ document.addEventListener("click", async (e) => {
         break;
       case "view-photo": {
         const image = $("img", button);
-        if (!image.src) throw new Error("照片暂未加载，请稍后再试。");
-        openDialog("餐食照片", '<img class="meal-full" alt="餐食照片">');
+        if (!image?.getAttribute("src") || !image.complete || !image.naturalWidth) throw new Error("照片暂不可用，请稍后再试。");
+        openDialog(button.dataset.photoTitle || "餐食照片", '<img class="meal-full" alt="图片预览">', true);
         $(".meal-full", dialog).src = image.src;
         break;
       }
@@ -531,7 +588,7 @@ document.addEventListener("click", async (e) => {
         break;
       }
       case "custom-record":
-        await openActualRecord();
+        await openActualRecord(null, meal || "breakfast");
         break;
       case "log-skipped":
         await openActualRecord(null, meal, "skipped");
@@ -594,6 +651,7 @@ document.addEventListener("click", async (e) => {
       case "image":
         openDialog("上传菜品图片", `<form id="upload" data-id="${id}">
           <label class="field">图片（最多 5 MB）<input type="file" name="photo" accept="image/jpeg,image/png,image/webp" required></label>
+          <div class="photo-preview upload-preview" data-upload-preview hidden><img alt="菜品图片预览"></div>
           <p class="caption">JPG、PNG 或 WebP，会自动裁正方向并按比例缩小。</p>
           <p class="error" role="alert"></p><button class="button primary" type="submit">上传</button></form>`);
         break;
@@ -603,7 +661,11 @@ document.addEventListener("click", async (e) => {
   }
 });
 
-window.addEventListener("hashchange", render);
+window.addEventListener("hashchange", () => {
+  if (dialog.open) dialog.close();
+  window.scrollTo(0, 0);
+  render();
+});
 if (state.token) {
   try {
     state.user = await api("/me");

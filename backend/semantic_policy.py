@@ -9,8 +9,8 @@ ACTION_CUE = re.compile(r"吃|喝|餐|饭|口味|营养|热量|偏好|想|希望
 REQUEST_CUE = re.compile(ACTION_CUE.pattern + r"|疲惫|很累|没精神|胃口|肠胃|运动后|训练后|天气|加班|熬夜|很忙|赶时间|赶项目")
 HARD_CUE = re.compile(
     r"过敏|不耐受|忌口|禁忌|禁食|严禁|禁止|不辣|无辣|不能(?:吃|喝|碰|有|放|加|含|出现|接触)|不可以(?:吃|喝|碰|放|加|含|出现|接触)|不可(?:食用|出现|含有)|不允许|不能接受|"
-    r"不(?:吃|喝|碰|放|加|含)|不要(?:吃|放|加|有|含|出现|包含)|别(?:吃|放|加|碰)|避开|排除|"
-    r"必须|一定要|务必|不得|绝对|严格|至少|最多|不超过|不低于|不高于|以内|以下|以上|(?:千卡|大卡|kcal|克)内|"
+    r"不(?:想)?(?:吃|喝|碰|放|加|含)|不要(?:吃|放|加|有|含|出现|包含|(?!(?:太|过于|那么|特别)))|别(?:吃|放|加|碰)|避开|排除|"
+    r"禁止|不许|必须|一定要|务必|不得|绝对|严格|至少|最多|不超过|不低于|不高于|以内|以下|以上|(?:千卡|大卡|kcal|克)内|"
     r"全素|蛋奶素|只吃|就定|就要|受不了|碰不了|吃不了|得有|得吃|"
     r"\ballerg\w*\b|\bmust\b|\bdo not (?:eat|include)\b", re.IGNORECASE,
 )
@@ -28,7 +28,7 @@ CLINICAL_CUE = re.compile(
 )
 OUTSIDE_SCOPE = re.compile(r"(?:(?:接下来|未来|连续)?(?:[2-9]|十|两|二|三|四|五|六|七|八|九)天|一周|一星期).{0,12}(?:食谱|菜单|饮食|规划)")
 
-DESCRIPTIVE_NEGATION = re.compile(r"(?:不吃|不想吃|不要吃|别吃)(?:太|过于|那么|特别)?(?:油腻|重口|刺激|干硬|太咸|太甜)")
+DESCRIPTIVE_NEGATION = re.compile(r"(?:不吃|不想吃|不要吃|别吃)(?:太|过于|那么|特别)?(?:油腻|重口|刺激|干硬|太咸|太甜)|不要(?:重复(?:吃)?|总吃一样的)")
 
 def literal_hard_request(text):
     # A complaint about a sensory attribute is a ranking preference, not a
@@ -50,7 +50,7 @@ MILD = re.compile(r"清淡|温和|温柔|柔和|不刺激|少刺激|口味淡|�
 COMFORT = re.compile(r"(?:胃|肠胃|肚子).{0,9}(?:舒服|轻松|温和|温柔|不刺激|没负担|少负担)|(?:温和|温柔|不刺激).{0,9}(?:胃|肠胃|肚子)|容易消化|好消化|易消化|胃口不太好|没胃口")
 OIL = re.compile(r"不油腻|少油|别太油|不那么油|清爽|清淡")
 ENERGY = re.compile(r"有精神|没精神|有活力|恢复体力|补充.{0,3}(?:能量|体力)|打起精神|精力|吃得均衡|营养均衡")
-VARIETY = re.compile(r"换换|换个口味|新鲜感|吃腻|吃烦|换着吃|不同口味|不重复")
+VARIETY = re.compile(r"换换|换个口味|新鲜感|吃腻|吃烦|换着吃|不同口味|不重复|不要重复|不要总吃一样的")
 
 def culinary_attributes(text):
     """Only ordinary taste/texture/variety proxies; never infer disease or calorie limits."""
