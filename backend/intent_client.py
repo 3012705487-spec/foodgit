@@ -13,7 +13,7 @@ from .semantic_policy import ACTION_CUE, ordinary_preference
 logger = logging.getLogger(__name__)
 DEEPSEEK_ENDPOINT = "https://api.deepseek.com/chat/completions"
 DEEPSEEK_MODEL = "deepseek-flash"
-PROMPT_VERSION = "meal-scoped-v5-actual-v6"
+PROMPT_VERSION = "meal-scoped-v5-actual-v6-goal-v7"
 
 # This schema comes from the same Pydantic models used by server-side validation.
 # Omit documentation metadata and defaults so the model returns only requested fields.
@@ -52,7 +52,7 @@ catalog_candidates 是当次实际数据库的菜品卡片，包含 ID、餐次�
 - flavor 只能是“清淡”“家常”“微辣”；不吃辣用 no_spicy=true。用户想要更辣但菜库只有微辣时，不要声称可提供其他辣度；如严格需要重辣则报告缺数据。
 - diet 只能是 vegetarian（蛋奶素）或 vegan（全素）。牛奶过敏/乳糖不耐受映射为排除“乳制品”；不清楚的过敏项如实报告，不替换成其他食材。
 - nutrients 是严格区间；nutrient_targets 是近似、可排序区间。键仅 kcal（千卡）, protein/carbs/fat（克）；只填必要的 min/max。保留用户明确数字，不擅自添加、压低或提高热量。上下界严格区分；近似数值使用合理的小范围。
-- portion_size: smaller/larger，表达相对份量。goal: maintain/lose/gain，仅全天、仅明确目标。balanced_energy=true 表示日常均衡能量。
+- portion_size: smaller/larger，表达相对份量。goal: maintain/lose/gain，仅全天、仅明确目标；“我在减脂/正在增肌”也属于明确目标。全天“想多吃点”输出全局 larger；只提某一餐时输出对应餐次的 larger。balanced_energy=true 表示日常均衡能量。
 - skip_meal=true 只用于 intent.meals 某个餐次且用户明确表示该整餐不吃/不安排（例如“明早不想吃饭”）；不得由少吃、忌某种食物、减脂或模糊感受推断。具体食材忌口不是跳过整餐。不得输出顶层 skip_meal=true。
 - 布尔偏好：light_oil=少添加油，soft_texture=软口感，high_protein=偏高蛋白，low_fat=偏低脂，low_carb=偏少碳水，more_variety=减少重复。
 - “软烂、容易消化的日常饭菜”可映射 soft_texture、light_oil、清淡；“补充能量、打起精神”可映射 balanced_energy。不能从疲惫或症状推断疾病、临床效果、食物疗效或营养数值，也不安排极端限制性饮食。

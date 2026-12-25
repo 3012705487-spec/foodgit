@@ -57,7 +57,7 @@ class StructuredPrompt(unittest.TestCase):
         self.assertEqual(context["food_aliases"]["西红柿"], ["番茄"])
         self.assertIn("面条类", context["recipe_tags_by_meal"]["breakfast"])
         self.assertIn("格式修复", second["messages"][-1]["content"])
-        self.assertEqual(response.json()["intent"]["prompt_version"], "meal-scoped-v5-actual-v6")
+        self.assertEqual(response.json()["intent"]["prompt_version"], "meal-scoped-v5-actual-v6-goal-v7")
         self.assertEqual(response.json()["intent"]["meals"]["lunch"]["flavor"], "微辣")
         self.assertEqual(response.json()["intent"]["meals"]["dinner"]["portion_size"], "smaller")
         self.assertEqual(response.json()["meals"][1]["flavor"], "微辣")

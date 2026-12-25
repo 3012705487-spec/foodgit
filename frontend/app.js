@@ -1,9 +1,11 @@
-import { $, escape, loginView, plannerView, planOutput, traceView, catalogView, profileView, recordsView, recordDayView, logForm, actualRecordForm, dishForm, recipeRow, usersView, roleForm, ROLES, quantityFactor, num } from "./views.js?v=20261223-review1";
+import { $, escape, loginView, plannerView, planOutput, intakeAlerts, traceView, catalogView, profileView, recordsView, recordDayView, logForm, actualRecordForm, dishForm, recipeRow, usersView, roleForm, ROLES, quantityFactor, num } from "./views.js?v=20261225-restore2";
+
+import { healthView, mountHealthChart, HEALTH_PERIODS } from "./health.js?v=20261225-restore2";
 
 const main = $("#content");
 const dialog = $("#dialog");
 const navigation = {
-  member: {planner: "饮食规划", catalog: "菜品库", records: "饮食记录", profile: "个人画像"},
+  member: {planner: "饮食规划", catalog: "菜品库", records: "饮食记录", health: "饮食健康", profile: "个人画像"},
   dish_admin: {catalog: "菜品管理"},
   user_admin: {users: "用户管理"},
 };
@@ -11,11 +13,14 @@ const state = {
   user: null, token: sessionStorage.getItem("shixu-token"),
   pages: { catalog: 1, records: 1, dayRecords: 1, plans: 1, users: 1 }, recordDay: "", userFilter: "",
   filter: { q: "", meal: "" },
-  ingredients: [], catalog: [], recordItems: [], plan: null, today: "",
+  ingredients: [], catalog: [], recordItems: [], plan: null, intakeInsights: null, healthDays: 7, today: "",
   draft: { message: "", vegetarian: false, exclude: [] },
 };
 let revision = 0;
+let insightsRevision = 0;
 let toastTimer;
+let planMutation = false;
+let disposeHealthChart = () => {};
 
 function notice(message) {
   $("#toast").textContent = message;
@@ -58,8 +63,10 @@ function route() {
 }
 
 function clearSession() {
+  disposeHealthChart();
+  disposeHealthChart = () => {};
   sessionStorage.removeItem("shixu-token");
-  Object.assign(state, { user: null, token: null, profile: null, targets: null, ingredients: [], catalog: [], recordItems: [], plan: null,
+  Object.assign(state, { user: null, token: null, profile: null, targets: null, ingredients: [], catalog: [], recordItems: [], plan: null, intakeInsights: null, healthDays: 7,
     pages: { catalog: 1, records: 1, dayRecords: 1, plans: 1, users: 1 }, recordDay: "", userFilter: "", filter: { q: "", meal: "" },
     draft: { message: "", vegetarian: false, exclude: [] },
   });
@@ -79,6 +86,7 @@ const navIcons = {
   planner: '<path d="M5 3v7m4-7v7M5 7h4M7 10v11m9-18c-3 2-4 6-4 10h4v8"/>',
   catalog: '<rect x="3" y="4" width="7" height="7" rx="2"/><rect x="14" y="4" width="7" height="7" rx="2"/><rect x="3" y="15" width="7" height="7" rx="2"/><rect x="14" y="15" width="7" height="7" rx="2"/>',
   records: '<rect x="4" y="4" width="16" height="18" rx="2"/><path d="M8 2v5m8-5v5M4 10h16m-12 5h3m2 0h3m-8 4h3"/>',
+  health: '<path d="M3 3v18h18M6 16l4-5 4 3 6-8"/><circle cx="6" cy="16" r="0.8"/><circle cx="10" cy="11" r="0.8"/><circle cx="14" cy="14" r="0.8"/><circle cx="20" cy="6" r="0.8"/>',
   profile: '<circle cx="12" cy="8" r="4"/><path d="M4 21v-2a8 8 0 0 1 16 0v2"/>',
   users: '<circle cx="9" cy="8" r="3.5"/><path d="M2 21v-2a7 7 0 0 1 14 0v2m1-17a3.5 3.5 0 0 1 0 7m2 3a5 5 0 0 1 3 5v2"/>',
 };
@@ -125,6 +133,8 @@ async function login(username, password) {
 
 async function render() {
   if (!state.user) { showLogin(); return; }
+  disposeHealthChart();
+  disposeHealthChart = () => {};
   const current = ++revision;
   const page = route();
   const day = page === "records" ? dateRoute() : "";
@@ -135,9 +145,18 @@ async function render() {
   renderTop(page);
   main.innerHTML = '<p class="loading" role="status">正在读取数据…</p>';
   try {
-    let html;
-    if (page === "planner") html = plannerView(state);
+    let html, healthStats;
+    if (page === "planner") {
+      state.intakeInsights = null;
+      html = plannerView(state);
+    }
     if (page === "profile") html = profileView(state);
+    if (page === "health") {
+      healthStats = await api("/stats?" + new URLSearchParams({days:state.healthDays}));
+      if (current !== revision) return;
+      if (healthStats.days?.length) state.today = healthStats.days.at(-1).date;
+      html = healthView(healthStats, state.healthDays, state.targets);
+    }
     if (page === "catalog") {
       const query = new URLSearchParams({ page: state.pages.catalog, size: 6, q: state.filter.q });
       if (state.filter.meal) query.set("meal", state.filter.meal);
@@ -172,6 +191,8 @@ async function render() {
     if (current === revision) {
       main.innerHTML = html;
       loadRecordPhotos(main);
+      if (page === "planner") refreshPlannerInsights();
+      if (page === "health") disposeHealthChart = mountHealthChart(main, healthStats, state.targets);
     }
   } catch (error) {
     if (current === revision) main.innerHTML = `<section class="card"><p class="error">${escape(error.message)}</p>
@@ -195,6 +216,22 @@ function asDataUrl(file) {
     reader.onerror = () => reject(new Error("照片读取失败，请重新选择。"));
     reader.readAsDataURL(file);
   });
+}
+
+async function refreshPlannerInsights() {
+  const token = state.token, current = revision, request = ++insightsRevision;
+  try {
+    const stats = await api("/stats?days=7");
+    if (state.token !== token || revision !== current || request !== insightsRevision || !$("#planner-insights")) return;
+    state.intakeInsights = stats.insights || null;
+    $("#planner-insights").innerHTML = intakeAlerts(state.intakeInsights);
+  } catch {
+    // The reminder must not block plan generation. No stale health assessment.
+    if (state.token === token && revision === current && request === insightsRevision && $("#planner-insights")) {
+      state.intakeInsights = null;
+      $("#planner-insights").innerHTML = '<p class="caption">近期饮食提醒暂未读取成功，可在饮食记录中查看。</p>';
+    }
+  }
 }
 
 function loadRecordPhotos(container) {
@@ -380,16 +417,20 @@ document.addEventListener("submit", async (e) => {
         notice("注册成功，请完善个人画像。");
         break;
       case "plan": {
-        draft(form);
-        const token = state.token;
-        const result = await api("/plans", {method: "POST", data: state.draft});
-        if (state.token !== token) break;
-        state.plan = result;
-        if ($("#plan-output")) {
-          $("#plan-output").innerHTML = planOutput(result);
-          if (matchMedia("(max-width: 760px)").matches) $("#plan-output").scrollIntoView({block: "start", behavior: "smooth"});
-        }
-        notice("方案已生成，并保存到规划历史");
+        if (planMutation) throw new Error("方案正在处理中，请稍后。");
+        planMutation = true;
+        try {
+          draft(form);
+          const token = state.token;
+          const result = await api("/plans", {method: "POST", data: state.draft});
+          if (state.token !== token) break;
+          state.plan = result;
+          if ($("#plan-output")) {
+            $("#plan-output").innerHTML = planOutput(result);
+            if (matchMedia("(max-width: 760px)").matches) $("#plan-output").scrollIntoView({block: "start", behavior: "smooth"});
+          }
+          notice("方案已生成，并保存到规划历史");
+        } finally { planMutation = false; }
         break;
       }
       case "record-date":
@@ -422,6 +463,7 @@ document.addEventListener("submit", async (e) => {
           ...(form.dataset.planId ? {plan_id: form.dataset.planId, plan_meal: form.dataset.planMeal} : {}),
         }});
         dialog.close();
+        if ($("#planner-insights")) refreshPlannerInsights();
         notice("就餐记录已保存");
         break;
       }
@@ -451,6 +493,7 @@ document.addEventListener("submit", async (e) => {
           }
           await render();
         }
+        if ($("#planner-insights")) refreshPlannerInsights();
         notice((editing ? "就餐记录已修改" : "就餐记录已保存") + (saved.estimate ? " · 含参考估算" : ""));
         break;
       }
@@ -558,12 +601,43 @@ document.addEventListener("click", async (e) => {
         state.pages[scope] = Number(page);
         await render();
         break;
+      case "health-period": {
+        const period = Number(value);
+        if (route() === "health" && HEALTH_PERIODS.includes(period) && state.healthDays !== period) {
+          state.healthDays = period;
+          await render();
+        }
+        break;
+      }
       case "reload":
         await render();
         break;
       case "close":
         dialog.close();
         break;
+      case "replace-meal": {
+        if (planMutation || !state.plan?.id) return;
+        const planId = state.plan.id, token = state.token;
+        const originalText = button.textContent;
+        planMutation = true;
+        button.disabled = true;
+        button.textContent = "更换中…";
+        const controls = [...main.querySelectorAll('[data-action="replace-meal"], #plan button[type="submit"]')];
+        controls.forEach(b => { b.disabled = true; });
+        try {
+          const result = await api("/plans/" + encodeURIComponent(planId) + "/replace/" + encodeURIComponent(meal), {method:"POST"});
+          if (state.token !== token || state.plan?.id !== planId) break;
+          state.plan = result;
+          if ($("#plan-output")) $("#plan-output").innerHTML = planOutput(result);
+          notice("餐品已更换，其他餐次保持不变；新方案已保存");
+        } finally {
+          planMutation = false;
+          button.textContent = originalText;
+          controls.forEach(b => { b.disabled = false; });
+          button.disabled = false;
+        }
+        break;
+      }
       case "log-plan":
         recordMeal(state.plan.meals.find(d => d.meal === meal), state.plan.id);
         break;

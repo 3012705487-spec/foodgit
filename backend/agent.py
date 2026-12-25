@@ -7,7 +7,9 @@ from .intents import (
     clause_context, SemanticChoice, DAY_SCOPE,
     UnresolvedCondition, interpret_locally, strip_lead_in, apply_food_or_recipe,
 )
-from .nutrition import LABELS, apply_requested_ranges, calculate_targets
+from .nutrition import LABELS
+from .intake_insights import dashboard_stats
+from .history_planning import history_adjusted_targets
 from .dish_search import eligible, meal_scope
 from .plan_review import review_plan
 from .plan_explanation import build_explanation
@@ -545,7 +547,13 @@ def interpret(message, profile, ingredients, request, client=None, *, catalog=()
                     if row["status"] == "unresolved" and not any(c.text == row["text"] for c in parsed.unresolved):
                         row["status"] = "inferred"
 
+    # Deterministically recognized goals and portion preferences survive missing
+    # or conflicting model fields. Preserve the scope of individual meal requests.
+    parsed.goal = local.goal or parsed.goal
+    parsed.portion_size = local.portion_size or parsed.portion_size
     for meal, prefs in local.meals.items():
+        if prefs.portion_size:
+            parsed.meals.setdefault(meal, MealIntent()).portion_size = prefs.portion_size
         if prefs.skip_meal:
             parsed.meals.setdefault(meal, MealIntent()).skip_meal = True
     parsed.skip_meal = False
@@ -583,6 +591,7 @@ def interpret(message, profile, ingredients, request, client=None, *, catalog=()
     diet = intent["diet"] or ("vegetarian" if request["vegetarian"] else None)
     return {
         **intent, "goal": parsed.goal or profile["goal"],
+        "goal_source": "request" if parsed.goal else "profile",
         "flavor": intent["flavor"] or profile["preferred_flavor"],
         "requested_flavor": parsed.flavor,
         "diet": diet, "vegetarian": diet in {"vegetarian", "vegan"},
@@ -721,18 +730,67 @@ def generate_plan(store, user_id, request, today=None, *, client=None, dish_sear
         raise Invalid("包含未知食材，请从食材列表选择。")
     catalog = store.dishes()[0]
     intent = interpret(request["message"], profile, ingredients, request, client, catalog=catalog, dish_search=dish_search)
-    targets = calculate_targets(profile, intent["goal"], intent["high_protein"],
-                                low_carb=intent["low_carb"], low_fat=intent["low_fat"])
-    apply_requested_ranges(targets, intent["nutrients"], intent["nutrient_targets"])
+    stats = dashboard_stats(store, user_id, today, 7, profile=profile, today=today)
+    effective, targets, adjustment = history_adjusted_targets(profile, intent, stats)
     recent = store.recent_dishes(user_id, (today - timedelta(days=6)).isoformat(), today.isoformat())
-    plan = plan_meals(catalog, targets, intent, recent)
-    review = review_plan(plan, intent, catalog)
-    explanation = explain(plan, intent, targets, recent)
-    detail, diagnostics = build_explanation(plan, intent, targets, review, explanation, request["message"], client)
+    plan = plan_meals(catalog, targets, effective, recent)
+    review = review_plan(plan, effective, catalog)
+    if adjustment:
+        review.append({"scope": "全天", "rule": adjustment["deferred_preference"],
+                       "status": "unmet", "required": False,
+                       "actual": "结合近期饮食记录，已调整为本次规划目标"})
+    explanation = explain(plan, effective, targets, recent)
+    detail, diagnostics = build_explanation(plan, effective, targets, review, explanation, request["message"], client)
     return {
         **plan, "request": request["message"], "intent": intent, "targets": targets,
+        **({"history_adjustment": adjustment, "effective_intent": effective} if adjustment else {}),
         "review": review,
         "explanation": explanation, "explanation_detail": detail, "explanation_diagnostics": diagnostics,
         "tools": ["interpret_request", *(["search_dishes"] if intent["semantic_diagnostics"].get("dish_retrieval") else []),
-                  "calculate_targets", "plan_meals", "review_plan", "explain_plan"],
+                  "review_recent_intake", "calculate_targets", "plan_meals", "review_plan", "explain_plan"],
     }
+
+
+def replace_plan_meal(store, user_id, original, meal, today=None):
+    """Re-optimize only the selected meal using the saved, already parsed request."""
+    from copy import deepcopy
+
+    today = today or date.today()
+    old = next((m for m in original.get("meals", []) if m["meal"] == meal), None)
+    if old is None:
+        raise Invalid("该餐原本未安排菜品，若需安排请重新生成整份方案。")
+    if not original.get("intent") or not original.get("targets") or "meals" not in original["intent"]:
+        raise Invalid("旧方案缺少重新优化所需信息，请重新生成。")
+    intent = deepcopy(original["intent"])
+    effective = deepcopy(original.get("effective_intent", intent))
+    targets = deepcopy(original["targets"])
+    # Still honor newly saved ingredient exclusions; never bypass them when
+    # reusing an older plan's parsed preferences and nutrition targets.
+    excluded = set(store.profile(user_id)["excluded_ingredients"])
+    names = {i["id"]: i["name"] for i in store.ingredients()}
+    for prefs in (intent, effective):
+        prefs["excluded_ids"] = sorted(set(prefs["excluded_ids"]) | excluded)
+        prefs["excluded_names"] = [names[i] for i in prefs["excluded_ids"] if i in names]
+    catalog = store.dishes()[0]
+    recent = store.recent_dishes(user_id, (today - timedelta(days=6)).isoformat(), today.isoformat())
+    fixed = {m["meal"]: m for m in original["meals"] if m["meal"] != meal}
+    plan = plan_meals(catalog, targets, effective, recent, fixed=fixed, replacing=(meal, old["dish_id"]))
+    review = review_plan(plan, effective, catalog)
+    adjustment = original.get("history_adjustment")
+    if adjustment:
+        review.append({"scope": "全天", "rule": adjustment["deferred_preference"],
+                       "status": "unmet", "required": False,
+                       "actual": "保留原方案已根据近期记录调整后的目标"})
+    explanation = explain(plan, effective, targets, recent)
+    explanation.insert(0, f"仅更换{MEAL_NAMES[meal]}，其余已安排餐次的菜品和用量保持不变，并按原规划目标重新核对全天营养。")
+    # No second LLM request is needed: the saved structured intent is sufficient.
+    detail, diagnostics = build_explanation(plan, effective, targets, review, explanation, original["request"])
+    detail["global"].insert(0, explanation[0])
+    return {**plan, "request": original["request"], "intent": intent, "targets": targets,
+            "effective_intent": effective, "replacement": {"from_plan_id": original["id"], "meal": meal,
+                "previous_dish_id": old["dish_id"], "previous_name": old["name"],
+                "locked_meals": [m for m in MEAL_NAMES if m != meal]},
+            **({"history_adjustment": adjustment} if adjustment else {}),
+            "review": review, "explanation": explanation, "explanation_detail": detail,
+            "explanation_diagnostics": diagnostics,
+            "tools": ["reuse_saved_intent", "lock_other_meals", "plan_meals", "review_plan", "explain_plan"]}

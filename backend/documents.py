@@ -19,7 +19,10 @@ def agent_document(plan):
         "review": plan.get("review", []),
         "explanation_detail": plan.get("explanation_detail"),
         "explanation_diagnostics": plan.get("explanation_diagnostics"),
+        **({"replacement": plan["replacement"]} if plan.get("replacement") else {}),
         **({"skipped_meals": plan["skipped_meals"]} if plan.get("skipped_meals") else {}),
+        **({"history_adjustment": plan["history_adjustment"], "effective_intent": plan["effective_intent"]}
+           if plan.get("history_adjustment") else {}),
     }
 
 

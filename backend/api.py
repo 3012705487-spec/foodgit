@@ -2,7 +2,7 @@ from contextlib import asynccontextmanager
 import asyncio
 import base64
 import binascii
-from datetime import date, timedelta
+from datetime import date
 from io import BytesIO
 import os
 from pathlib import Path as FilePath
@@ -22,7 +22,8 @@ from fastapi.staticfiles import StaticFiles
 from PIL import Image, ImageOps, UnidentifiedImageError
 from starlette.concurrency import run_in_threadpool
 
-from .agent import generate_plan
+from .agent import generate_plan, replace_plan_meal
+from .intake_insights import dashboard_stats
 from .config import Settings
 from .dish_search import DishSearch, eligible
 from .concurrency import PlanningJobs, ServiceBusy
@@ -34,7 +35,7 @@ from .models import (ActualRecord, DishInput, Login, Meal, NewUser, PlanRequest,
                      Record, ResetPassword, UserEnabled, UserRole)
 from .nutrition import calculate_targets
 from .plan_service import PlanService
-from .storage import MEALS, NUTRIENTS, Invalid, Store
+from .storage import Invalid, Store
 
 
 logger = logging.getLogger(__name__)
@@ -48,32 +49,6 @@ ID = Annotated[int, Path(gt=0, le=2_147_483_647)]
 
 def paginated(items, total, page, size):
     return {"items": items, "total": total, "page": page, "size": size}
-
-
-def dashboard_stats(store, user_id, end, days):
-    start = end - timedelta(days=days - 1)
-    rows = store.daily_meals(user_id, start.isoformat(), end.isoformat())
-    index = {(row["eaten_on"], row["meal"]): row for row in rows}
-    grid = []
-    for step in range(days):
-        day = (start + timedelta(days=step)).isoformat()
-        meals = {}
-        for meal in MEALS:
-            row = index.get((day, meal), {})
-            meals[meal] = {"entries": row.get("entries", 0), **{n: round(row.get(n, 0), 1) for n in NUTRIENTS},
-                           "unknown": row.get("unknown", {n: 0 for n in NUTRIENTS}),
-                           "skipped": row.get("skipped", False)}
-        grid.append({
-            "date": day, "meals": meals,
-            "total": {n: round(sum(meal[n] for meal in meals.values()), 1) for n in NUTRIENTS},
-        })
-    return {
-        "days": grid, "recorded_days": len({row["eaten_on"] for row in rows}),
-        "records": sum(row["entries"] for row in rows),
-        "estimated_records": sum(row.get("estimated", 0) for row in rows),
-        "totals": {key: round(sum(row[key] for row in rows), 1) for key in NUTRIENTS},
-        "unknown": {key: sum(row.get("unknown", {}).get(key, 0) for row in rows) for key in NUTRIENTS},
-    }
 
 
 def normalize_image(content, size):
@@ -370,6 +345,20 @@ def create_app(data_dir=None, settings=None):
         def execute():
             options = {"dish_search": app.state.dish_search} if app.state.dish_search else {}
             result = generate_plan(store, user["id"], payload.model_dump(), client=app.state.intent_client, **options)
+            return app.state.plan_service.save(user["id"], result)
+
+        return await app.state.plan_jobs.run(execute)
+
+    @app.post("/api/plans/{plan_id}/replace/{meal}", status_code=201)
+    async def replace_meal(plan_id: str, meal: Meal, user=Depends(member)):
+        if not re.fullmatch("[0-9a-f]{32}", plan_id):
+            raise HTTPException(404, "方案不存在。")
+
+        def execute():
+            original = store.plan(user["id"], plan_id)
+            if original is None:
+                raise HTTPException(404, "方案不存在。")
+            result = replace_plan_meal(store, user["id"], original, meal)
             return app.state.plan_service.save(user["id"], result)
 
         return await app.state.plan_jobs.run(execute)

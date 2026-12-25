@@ -11,6 +11,7 @@ MEAL_NAMES = dict(zip(MEALS, ("早餐", "午餐", "晚餐")))
 MEAL_SHARES = dict(zip(MEALS, (0.28, 0.38, 0.34)))
 MEAL_SIZE_WEIGHTS = {"smaller": 0.75, "larger": 1.25}
 PORTIONS = (0.5, 0.75, 1, 1.25, 1.5, 1.75, 2)
+ENERGY_CENTER_WEIGHT = 8.0
 DIET_EXCLUSIONS = {
     "vegetarian": {"meat", "seafood"},
     "vegan": {"meat", "seafood", "egg", "dairy", "honey"},
@@ -179,7 +180,7 @@ def scoring_context(targets):
         low = limits["min"] * 10 if limits["min"] is not None else 0
         high = limits["max"] * 10 if limits["max"] is not None else float("inf")
         divisor = max(1, high if high != float("inf") else low)
-        bands.append((round(low, 8), round(high, 8), (2 if key == "kcal" else 1) / divisor))
+        bands.append((round(low, 8), round(high, 8), (5 if key == "kcal" else 1) / divisor))
     goal = targets["energy_center"] * 10
     strict = nutrient_limits(targets.get("requested_ranges", {}))
     return bands, goal, strict
@@ -201,7 +202,7 @@ def assess_combination(choices, context, required_mask, preferred_mask):
     misses = sum(c.missed for c in choices) + (preferred_mask & ~hits).bit_count()
     gap = sum(weight * max(low - value, value - high, 0)
               for value, (low, high, weight) in zip(totals, bands))
-    fit = sum(c.cost for c in choices) + 1.8 * abs(totals[0] - goal) / goal + 0.16 * repeated_dishes(choices)
+    fit = sum(c.cost for c in choices) + ENERGY_CENTER_WEIGHT * abs(totals[0] - goal) / goal + 0.16 * repeated_dishes(choices)
     return (misses, gap, fit)
 
 
@@ -245,7 +246,7 @@ def find_combination(options, targets, required_mask, preferred_mask):
             missing_bound = pair_missing + d_min_miss + (preferred_mask & ~possible_hits).bit_count()
             gap_bound = sum(weight * max(low - (p + hi), p + lo - high, 0)
                             for p, lo, hi, (low, high, weight) in zip(pair, d_min, d_max, bands))
-            energy_bound = 1.8 * max(goal - pair[0] - d_max[0], pair[0] + d_min[0] - goal, 0) / goal
+            energy_bound = ENERGY_CENTER_WEIGHT * max(goal - pair[0] - d_max[0], pair[0] + d_min[0] - goal, 0) / goal
             if (missing_bound, gap_bound, pair_cost + d_min_cost + energy_bound) >= best_score:
                 continue
 
@@ -269,7 +270,7 @@ def find_combination(options, targets, required_mask, preferred_mask):
                     continue
                 checked += 1
                 repeats = repeated_dishes((breakfast, lunch, dinner))
-                fit = cost + 1.8 * abs(totals[0] - goal) / goal + 0.16 * repeats
+                fit = cost + ENERGY_CENTER_WEIGHT * abs(totals[0] - goal) / goal + 0.16 * repeats
                 if missing == best_score[0] and best_score[1] == 0 and fit >= best_score[2]:
                     continue
                 gap = sum(weight * max(low - value, value - high, 0)
@@ -281,7 +282,8 @@ def find_combination(options, targets, required_mask, preferred_mask):
     return best, checked
 
 
-def plan_meals(catalog, targets, intent, recent):
+def plan_meals(catalog, targets, intent, recent, *, fixed=None, replacing=None):
+    fixed = fixed or {}
     required = intent.get("require", [])
     preferred = intent.get("prefer", [])
     by_meal = intent.get("meals", {})
@@ -328,13 +330,44 @@ def plan_meals(catalog, targets, intent, recent):
                 options[meal] = sorted(existing + [c for c in cross if c.missed < best_native],
                                        key=lambda c: (c.missed, c.cost))
         eligible_count = len({c.dish["id"] for choices in options.values() for c in choices if c.dish["id"] is not None})
+    if replacing:
+        changed_meal, old_dish = replacing
+        # Allow compatible recipes from the whole catalog for the selected meal.
+        # Other meals (including their amounts) are fixed variables.
+        variants = [dict(d, meal=changed_meal, catalog_meal=d["meal"])
+                    for d in catalog if d["meal"] != changed_meal and d["id"] != old_dish]
+        cross, _ = build_options(variants, targets["energy_center"], intent, recent, required + preferred)
+        choices = [c for c in options[changed_meal] if c.dish["id"] != old_dish] + cross[changed_meal]
+        options[changed_meal] = sorted(choices, key=lambda c: (c.missed, c.cost))
+        if cross[changed_meal] and changed_meal not in alternates:
+            alternates.append(changed_meal)
+        recipes = {d["id"]: d for d in catalog}
+        for meal, previous in fixed.items():
+            recipe = recipes.get(previous["dish_id"])
+            if recipe is None:
+                raise Invalid(f"{MEAL_NAMES[meal]}原菜品已不存在，请重新生成整份方案。")
+            if recipe["meal"] != meal:
+                recipe = dict(recipe, meal=meal, catalog_meal=recipe["meal"])
+                if meal not in alternates:
+                    alternates.append(meal)
+            candidate_options, _ = build_options([recipe], targets["energy_center"], intent, recent, required + preferred)
+            locked = [c for c in candidate_options[meal] if c.portion == previous["portions"]]
+            if not locked:
+                raise Invalid(f"{MEAL_NAMES[meal]}已锁定的菜品不再满足限制条件，请重新生成整份方案。")
+            options[meal] = locked
+        eligible_count = len({c.dish["id"] for choices in options.values() for c in choices
+                              if c.dish["id"] is not None})
     missing = [MEAL_NAMES[meal] for meal, choices in options.items() if not choices]
+    if missing and replacing:
+        raise Invalid(f"{MEAL_NAMES[replacing[0]]}没有其他符合原要求的菜品，原方案保持不变。")
     if missing:
         raise Invalid(f"{'、'.join(missing)}在全菜库中没有符合硬性条件的配方与用量。请确认该餐的忌口、必选项或营养范围。")
 
     required_mask = (1 << len(required)) - 1
     preferred_mask = ((1 << len(preferred)) - 1) << len(required)
     best, checked = find_combination(options, search_targets, required_mask, preferred_mask)
+    if best is None and replacing:
+        raise Invalid("固定其他餐次后，没有能同时满足原有硬性条件的替换方案，原方案保持不变。")
     if best is None:
         strict_requirements = []
         if required:
@@ -443,6 +476,16 @@ def plan_meals(catalog, targets, intent, recent):
                             for item in dish["ingredients"]],
             "recent_count": recent.get(dish["id"], 0),
         })
+    # No silent changes to locked dishes, even if the admin recently edited a recipe.
+    for index, meal in enumerate(meals):
+        previous = fixed.get(meal["meal"])
+        if previous is None:
+            continue
+        stable = ("dish_id", "name", "meal", "flavor", "portions", "catalog_meal",
+                  "standard_grams", "grams", "soft_texture", "nutrients", "ingredients")
+        if any(meal.get(k) != previous.get(k) for k in stable):
+            raise Invalid(f"{MEAL_NAMES[meal['meal']]}原菜品数据已有更新，请重新生成整份方案。")
+        meals[index] = deepcopy(previous)
     totals = dict(zip(NUTRIENTS, (value / 10 for value in best[3])))
     deviations = [
         {"key": key, "label": band["label"], "unit": band["unit"], "actual": totals[key],

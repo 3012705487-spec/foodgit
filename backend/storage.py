@@ -606,6 +606,21 @@ class Store:
                    GROUP BY dish_id""", (user_id, start, end),
             ).fetchall()}
 
+    def intake_patterns(self, user_id, start, end):
+        """Read light-weight taste evidence for actual entries only."""
+        with self.connection() as db:
+            return [dict(row) for row in db.execute(
+                """SELECT r.eaten_on, r.meal, r.dish_name,
+                          CASE WHEN d.name=r.dish_name THEN d.flavor ELSE NULL END AS flavor
+                   FROM intake_records r LEFT JOIN dishes d ON d.id=r.dish_id
+                   WHERE r.user_id=? AND r.eaten_on BETWEEN ? AND ?
+                   UNION ALL
+                   SELECT m.eaten_on, m.meal, m.dish_name, NULL AS flavor
+                   FROM manual_intake_records m
+                   WHERE m.user_id=? AND m.eaten_on BETWEEN ? AND ? AND m.record_kind='custom'""",
+                (user_id, start, end, user_id, start, end),
+            ).fetchall()]
+
     def daily_meals(self, user_id, start, end):
         with self.connection() as db:
             # One read snapshot across both record types. The catalog side is

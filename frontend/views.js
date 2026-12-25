@@ -72,8 +72,8 @@ function visual(dish) {
 
 export function traceView(trace) {
   if (trace.status === "pending") return "<p>规划过程正在同步，请稍后重新查看。</p>";
-  const steps = {interpret_request: "解析需求", search_dishes: "检索相近菜品", calculate_targets: "计算营养目标",
-    plan_meals: "筛选组合", review_plan: "复核结果", explain_plan: "生成说明"};
+  const steps = {interpret_request: "解析需求", search_dishes: "检索相近菜品", review_recent_intake: "核对近期记录", calculate_targets: "计算营养目标",
+    reuse_saved_intent: "沿用原饮食要求", lock_other_meals: "固定其他餐次", plan_meals: "筛选组合", review_plan: "复核结果", explain_plan: "生成说明"};
   const search = trace.search || {};
   const checks = (trace.review || []).map(r =>
     `<li><strong>${escape(r.scope)} · ${escape(r.rule)}</strong><br>${escape(r.actual)}${r.status === "met" ? "（已满足）" : r.status === "unmet" ? "（未满足）" : ""}</li>`);
@@ -151,6 +151,76 @@ function friendlyReviewLine(line) {
   return prefix + `${rule}${actual ? "；实际安排 " + actual : ""}，${verdict}。`;
 }
 
+function planTargetSummary(targets, skipped) {
+  if (targets.profile_energy_center == null) return "";
+  const goalNames = {maintain: "维持体重", lose: "减脂", gain: "增肌／增重"};
+  const source = targets.goal_source === "recent_intake" ? "结合近期饮食" : targets.goal_source === "request" ? "本次需求" : "个人画像";
+  const explicitEnergy = targets.requested_ranges?.kcal || targets.preferred_ranges?.kcal;
+  const portion = targets.portion_preference === "larger" && !explicitEnergy ? " · 份量偏充足" : "";
+  return `<div class="plan-target-summary"><div><strong>本次规划目标</strong><span class="caption">${source} · ${goalNames[targets.goal] || ""}${portion}</span></div>
+    <div class="plan-target-energy"><strong>${num(targets.energy_center)}</strong> kcal</div>
+    ${targets.profile_energy_center !== targets.energy_center ? `<p class="caption">画像参考中心 ${num(targets.profile_energy_center)} kcal</p>` : ""}
+    ${explicitEnergy ? '<p class="caption">已纳入本次明确填写的能量条件。</p>' : ""}
+    ${targets.energy_goal_adjusted ? '<p class="caption">当前画像不适合降低能量目标，本次按维持目标安排。</p>' : ""}
+    ${skipped.length ? '<p class="caption">本次只规划指定餐次，全日参考目标保持不变。</p>' : ""}</div>`;
+}
+
+// One shared presentation rule for the record list, day detail and health tab.
+export function assessmentPresentation(assessment) {
+  const issues = Array.isArray(assessment?.issues) ? assessment.issues : [];
+  const codes = issues.map(i => i.code);
+  if (assessment?.status === "attention") {
+    if (codes.includes("kcal_high")) return {tone:"high", label:"能量偏高"};
+    if (codes.includes("kcal_low")) return {tone:"low", label:"能量偏低"};
+    const numeric = codes.filter(c => /^(protein|carbs|fat)_(high|low)$/.test(c || ""));
+    if (numeric.length && numeric.every(c => c.endsWith("_high"))) return {tone:"high", label:"摄入偏高"};
+    if (numeric.length && numeric.every(c => c.endsWith("_low"))) return {tone:"low", label:"摄入偏低"};
+    return {tone:"attention", label:"需要关注"};
+  }
+  return assessment?.status === "balanced" ? {tone:"balanced",label:"参考范围内"} :
+    {tone:"incomplete",label:"待完善"};
+}
+
+export function intakeAlerts(insights) {
+  const alerts = insights?.alerts;
+  if (!alerts?.length) return "";
+  const a = alerts.find(item => item.code === "kcal_high" || item.code === "kcal_low") || alerts[0];
+  const other = alerts.length - 1;
+  const tone = a.code?.endsWith("_low") ? "low" : "high";
+  return `<section class="intake-alert-panel intake-alert-panel--compact intake-tone--${tone}" role="status">
+    <div class="intake-compact-copy"><strong>近期饮食提醒</strong>
+      <p>连续 ${escape(a.days)} 天 · ${escape(a.label)}${other ? `，另有 ${other} 项提醒` : ""}。${a.code?.startsWith("kcal_") ? "生成方案时将核对是否需要调整全天目标。" : "可查看近期饮食情况。"}</p>
+    </div><a href="#health" class="button plain">详情 ›</a></section>`;
+}
+
+function historyAdjustmentSummary(adjustment) {
+  if (!adjustment) return "";
+  const different = adjustment.requested_energy_center != null &&
+    adjustment.requested_energy_center !== adjustment.applied_energy_center;
+  return `<section class="history-adjustment intake-tone--${adjustment.direction === "low" ? "low" : "high"}" role="status">
+    <strong>已结合近期饮食调整方案</strong><p>${escape(adjustment.reason)}${escape(adjustment.summary)}</p>
+    ${different ? `<div class="history-adjustment-target"><span>原规划中心 <b>${num(adjustment.requested_energy_center)}</b> kcal</span><span aria-hidden="true">→</span><span>本次规划中心 <b>${num(adjustment.applied_energy_center)}</b> kcal</span></div>` : ""}
+  </section>`;
+}
+
+function dayMarker(assessment) {
+  if (!assessment) return "";
+  const {tone,label} = assessmentPresentation(assessment);
+  return `<span class="day-marker intake-tone--${tone}">${label}</span>`;
+}
+
+function dayAssessment(assessment) {
+  if (!assessment) return "";
+  const {issues=[], complete, unknown=[], estimated} = assessment;
+  const {tone,label} = assessmentPresentation(assessment);
+  return `<div class="day-assessment day-assessment-detail intake-tone--${tone}">
+    <strong class="day-assessment-label"><span aria-hidden="true">${tone === "balanced" ? "✓" : tone === "incomplete" ? "·" : "!"}</span> ${label}</strong>
+    ${issues.length ? `<ul>${issues.map(i => `<li><b class="day-issue--${i.code?.endsWith("_low") ? "low" : i.code?.endsWith("_high") ? "high" : "other"}">${escape(i.label)}</b>：${escape(i.detail)}<p>${escape(i.guidance)}</p></li>`).join("")}</ul>` : ""}
+    ${!complete ? '<p>三餐记录尚未齐全，全天总量待核对。</p>' : unknown.length ? '<p>部分营养数值未知，尚不能完整核对。</p>' : ""}
+    ${estimated ? '<p class="caption">含参考估算</p>' : ""}
+  </div>`;
+}
+
 export function planOutput(plan) {
   if (!plan) return `<section class="card"><div class="sectionhead"><h2>本次饮食方案</h2><span class="badge">一日三餐</span></div>
     ${empty("你的三餐计划将在这里出现", "输入你今天想怎么吃，或选择一个示例开始。")}</section>`;
@@ -161,14 +231,17 @@ export function planOutput(plan) {
   const detail = plan.explanation_detail;
   return `<section class="card"><div class="sectionhead"><h2>一日三餐方案</h2>
     <span class="badge ${closest || skipped.length ? "warning" : ""}">${skipped.length ? "部分餐次方案" : closest ? "近似方案" : "营养区间达标"}</span></div>
+    ${historyAdjustmentSummary(plan.history_adjustment)}
+    ${planTargetSummary(plan.targets, skipped)}
     ${metrics(plan.totals, plan.targets.ranges)}
+    <p class="caption meal-replacement-note">${plan.replacement ? `已更换${MEALS[plan.replacement.meal]}，其他餐次及用量保持不变。` : "可单独更换某一餐，其他餐次及用量保持不变。"}</p>
     ${displayMeals.map((dish) => dish.skipped ? `<article class="meal">${visual(dish)}<div>
       <p class="caption">${MEALS[dish.meal]}</p><h3>本餐未规划</h3><p class="caption">按你的要求不安排菜品</p>
     </div><button class="button" data-action="log-skipped" data-meal="${dish.meal}">记一餐</button></article>` : `<article class="meal">${visual(dish)}<div>
       <p class="caption">${MEALS[dish.meal]} · ${dish.flavor}${dish.soft_texture ? " · 软口感" : ""}${dish.catalog_meal && dish.catalog_meal !== dish.meal ? " · 跨餐次搭配" : ""}</p><h3>${escape(dish.name)}</h3>
       <p class="caption meal-ingredients">${dish.ingredients.map((i) => escape(i.name) + " " + num(i.grams) + "g").join(" · ")}</p>
       <p class="caption meal-amount">食材合计约 ${num(dish.grams)} g · ${num(dish.nutrients.kcal)} kcal</p>
-    </div><button class="button" data-action="log-plan" data-meal="${dish.meal}">记一餐</button></article>`).join("")}
+    </div><div class="plan-meal-actions"><button type="button" class="button" data-action="replace-meal" data-meal="${dish.meal}" aria-label="更换${MEALS[dish.meal]}">更换餐品</button><button class="button" data-action="log-plan" data-meal="${dish.meal}">记一餐</button></div></article>`).join("")}
     </section><section class="card"><h2 class="card-title">为什么这么搭配</h2>
     <p class="caption">筛选后有 ${plan.search.eligible_dishes} 道候选菜，比较了 ${num(plan.search.combinations)} 种组合。</p>
     ${detail ? `<ul class="explanation">${detail.global.map(line => `<li>${escape(line)}</li>`).join("")}</ul>
@@ -181,13 +254,13 @@ export function planOutput(plan) {
 
 export function plannerView(state) {
   const { profile, targets, ingredients, plan } = state;
-  return `${hero()}<div class="layout planner-layout">
+  return `${hero()}<div id="planner-insights" aria-live="polite">${intakeAlerts(state.intakeInsights)}</div><div class="layout planner-layout">
     <div class="stack planner-input-stack"><section class="card planner-form-card"><h2 class="card-title">今天想怎么吃？</h2>
       <p class="caption">可以指定想吃的菜、忌口，以及全天或单餐的营养目标。留空时按个人画像规划。</p>
       <form id="plan" style="margin-top:14px">
         <label class="field">饮食需求<textarea name="message" maxlength="300" rows="3"
           placeholder="例如：我想减脂，早餐想吃燕麦，晚餐少油，全天别放花生">${escape(state.draft.message)}</textarea></label>
-        <div class="chips" aria-label="示例需求">${["早餐想喝粥，晚餐不超过500大卡", "对虾和花生过敏，晚餐少油", "午餐鸡肉或牛肉任选一种，全天蛋白质至少90克"].map((p) =>
+        <div class="chips" aria-label="示例需求">${["我在减脂，口味清淡", "我正在增肌", "今天想多吃点", "早餐想喝粥，晚餐不超过500大卡", "对虾和花生过敏，晚餐少油", "午餐鸡肉或牛肉任选一种，全天蛋白质至少90克"].map((p) =>
           `<button type="button" class="chip" data-action="prompt" data-value="${p}">${p}</button>`).join("")}</div>
         <label class="choice"><input type="checkbox" name="vegetarian" ${state.draft.vegetarian ? "checked" : ""}>蛋奶素（可含蛋、奶）</label>
         ${exclusions(ingredients, state.draft.exclude)}
@@ -303,9 +376,9 @@ export function recordsView(records, stats, plans) {
     <div class="sectionhead week-heading"><h3>日期 × 餐次</h3><span class="caption">点击日期查看当天明细 · kcal</span></div>
     <div class="table-wrap responsive-wrap"><table class="week-table"><thead><tr><th scope="col">日期</th>${Object.values(MEALS).map(m => `<th scope="col">${m}</th>`).join("")}
     <th scope="col">全天</th></tr></thead><tbody>
-    ${[...stats.days].reverse().map(day => `<tr><th scope="row" class="week-date"><a class="day-link" href="#records/${escape(day.date)}">${escape(day.date.slice(5))}${day.date === today ? '<span class="caption"> 今天</span>' : ""}<span aria-hidden="true"> ›</span></a></th>
-      ${Object.entries(day.meals).map(([mealKey, meal]) => `<td class="heat" data-label="${MEALS[mealKey]}"><span class="level-${meal.entries ? Math.max(1, Math.ceil(4 * meal.kcal / max)) : 0}">${mealEnergy(meal)}</span></td>`).join("")}<td class="week-total" data-label="全天">${num(day.total.kcal)}${Object.values(day.meals).some(m => m.unknown?.kcal) ? "＋未知" : ""}</td></tr>`).join("")}
-    </tbody></table></div>${datePicker(today)}</section>
+    ${[...stats.days].reverse().map(day => `<tr><th scope="row" class="week-date"><a class="day-link" href="#records/${escape(day.date)}">${escape(day.date.slice(5))}${day.date === today ? '<span class="caption"> 今天</span>' : ""}${dayMarker(day.assessment)}<span aria-hidden="true"> ›</span></a></th>
+      ${Object.entries(day.meals).map(([mealKey, meal]) => `<td class="heat" data-label="${MEALS[mealKey]}"><span class="level-${meal.entries ? Math.max(1, Math.ceil(4 * meal.kcal / max)) : 0}">${mealEnergy(meal)}</span></td>`).join("")}<td class="week-total" data-label="全天">${Object.values(day.meals).some(m => m.entries && m.entries > (m.unknown?.kcal || 0)) ? num(day.total.kcal) : "—"}${Object.values(day.meals).some(m => m.unknown?.kcal) ? "＋未知" : ""}</td></tr>`).join("")}
+    </tbody></table></div><p class="caption intake-reference-note">红色：偏高或需关注 · 橙色：偏低 · 绿色：参考范围内 · 灰色：待完善。点击日期查看详细分析。</p>${datePicker(today)}</section>
   <section class="card"><div class="sectionhead"><h2>就餐明细</h2><span class="caption">最近记录</span></div>${records.total ? recordTable(records.items) + pages(records, "records") : empty("还没有就餐记录", "从已生成的饮食方案或菜品库记下实际吃过的一餐。")}</section>
   <section class="card"><h2 class="card-title">规划历史</h2>${plans.total ? `<div class="table-wrap responsive-wrap"><table class="responsive-table history-table"><thead>
     <tr><th>生成时间</th><th>需求</th><th>估算能量</th><th>操作</th></tr></thead><tbody>
@@ -321,6 +394,7 @@ export function recordDayView(records, stats, date, today) {
   ${head(escape(date), "当天饮食记录", '<button class="button primary" data-action="custom-record">记一餐</button>')}</div>
   <div class="stack"><section class="card"><div class="sectionhead"><h2>全天摄入汇总</h2><span class="caption">${stats.records} 条记录</span></div>
     ${metrics(stats.totals)}${statsNotes(stats)}
+    ${dayAssessment(day?.assessment)}
     ${datePicker(today, date)}</section>
   ${Object.entries(MEALS).map(([meal, label]) => {
     const items = records.items.filter(r => r.meal === meal);
